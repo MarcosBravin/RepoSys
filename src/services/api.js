@@ -3,8 +3,8 @@ import axios from 'axios';
 const BASE = '/api';
 const TOKEN_KEY = 'reposys:token';
 const REFRESH_TOKEN_KEY = 'reposys:refresh-token';
-const RAW_BACKEND_URL = process.env.REACT_APP_API_URL || '';
-const BACKEND_PORT = process.env.REACT_APP_BACKEND_PORT || '3001';
+const RAW_BACKEND_URL = import.meta.env.VITE_API_URL || '';
+const BACKEND_PORT = import.meta.env.VITE_BACKEND_PORT || '3001';
 
 function getBackendUrl() {
   if (RAW_BACKEND_URL) {

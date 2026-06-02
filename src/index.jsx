@@ -7,7 +7,7 @@ root.render(<React.StrictMode><App /></React.StrictMode>);
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    if (process.env.NODE_ENV === 'production') {
+    if (import.meta.env.PROD) {
       navigator.serviceWorker.register('/service-worker.js').catch((error) => {
         console.error('Falha ao registrar o service worker', error);
       });

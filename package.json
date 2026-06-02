@@ -14,22 +14,24 @@
     "date-fns": "^2.30.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "react-scripts": "5.0.1",
     "socket.io-client": "^4.6.1",
     "underscore": "^1.13.8",
     "yaml": "^2.9.0"
   },
   "scripts": {
     "start": "npm run dev",
-    "client": "react-scripts start",
+    "client": "vite",
     "server": "npm --prefix server run dev",
     "dev": "concurrently \"npm run server\" \"npm run client\"",
-    "build": "react-scripts build",
+    "build": "vite build",
+    "preview": "vite preview",
     "install:all": "npm install && npm --prefix server install",
     "setup": "npm run install:all"
   },
   "devDependencies": {
-    "concurrently": "^8.2.2"
+    "@vitejs/plugin-react": "^6.0.2",
+    "concurrently": "^8.2.2",
+    "vite": "^8.0.16"
   },
   "browserslist": {
     "production": [
@@ -42,6 +44,5 @@
       "last 1 firefox version",
       "last 1 safari version"
     ]
-  },
-  "proxy": "http://localhost:3001"
+  }
 }
