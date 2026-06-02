@@ -18,6 +18,7 @@ import {
 import DashboardIcon from '@mui/icons-material/Dashboard';
 import TableChartIcon from '@mui/icons-material/TableChart';
 import CalendarMonthIcon from '@mui/icons-material/CalendarMonth';
+import EventBusyIcon from '@mui/icons-material/EventBusy';
 import ManageAccountsIcon from '@mui/icons-material/ManageAccounts';
 import StickyNote2OutlinedIcon from '@mui/icons-material/StickyNote2Outlined';
 import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
@@ -47,6 +48,7 @@ export default function Sidebar({
     { id: 'dashboard', label: 'Dashboard', icon: <DashboardIcon /> },
     { id: 'tabela', label: 'Reposições', icon: <TableChartIcon /> },
     { id: 'agenda', label: 'Agenda Semanal', icon: <CalendarMonthIcon /> },
+    { id: 'faltas', label: 'Lancamento de Faltas', icon: <EventBusyIcon /> },
     { id: 'notes', label: 'Anotações', icon: <StickyNote2OutlinedIcon /> },
   ];
 

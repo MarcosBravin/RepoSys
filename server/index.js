@@ -11,13 +11,17 @@ const { Server } = require('socket.io');
 const {
   addActivity,
   computeStats,
+  createFalta,
   createNote,
+  createReposicoesFromFaltas,
   createReposicao,
   createUser,
+  deleteFalta,
   deleteNote,
   deleteReposicao,
   deleteRefreshToken,
   deleteRefreshTokensByUserId,
+  getFaltaById,
   getRefreshToken,
   getRecentActivity,
   getReposicaoById,
@@ -26,11 +30,13 @@ const {
   getUserById,
   getNoteById,
   initializeDatabase,
+  listFaltas,
   listNotes,
   listReposicoes,
   listUsers,
   normalizeText,
   sanitizeUser,
+  updateFalta,
   updateNote,
   updateReposicao,
   updateUser,
@@ -519,6 +525,125 @@ app.get('/api/reposicoes/:id', authRequired, asyncHandler(async (req, res) => {
   const item = await getReposicaoById(req.params.id);
   if (!item) return res.status(404).json({ error: 'Não encontrado' });
   res.json(item);
+}));
+
+app.get('/api/faltas', authRequired, asyncHandler(async (req, res) => {
+  const rows = await listFaltas({
+    search: normalizeText(req.query.search),
+    status: normalizeText(req.query.status),
+    dia: normalizeText(req.query.dia),
+    precisaReposicao: normalizeText(req.query.precisaReposicao).toLowerCase() === 'true',
+  });
+  res.json(rows);
+}));
+
+app.get('/api/faltas/:id', authRequired, asyncHandler(async (req, res) => {
+  const item = await getFaltaById(req.params.id);
+  if (!item) return res.status(404).json({ error: 'Falta nÃ£o encontrada' });
+  res.json(item);
+}));
+
+app.post('/api/faltas', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const nome = normalizeText(req.body.nome);
+  if (!nome) return res.status(400).json({ error: 'Nome do aluno Ã© obrigatÃ³rio' });
+
+  const item = await createFalta({
+    nome,
+    motivo: normalizeText(req.body.motivo),
+    obs: normalizeText(req.body.obs),
+    data: normalizeText(req.body.data),
+    hora: normalizeText(req.body.hora),
+    dia: normalizeText(req.body.dia, 'SEGUNDA'),
+    status: normalizeText(req.body.status, 'ABERTA'),
+    precisaReposicao: Boolean(req.body.precisaReposicao),
+    reposicaoId: req.body.reposicaoId ?? null,
+    userId: req.user.id,
+  });
+
+  const activity = await addActivity('FALTA_CREATE', `Nova falta lancada: ${item.nome}`, item, req.user.id);
+  io.emit('activity', activity);
+  io.emit('falta:created', item);
+  res.status(201).json(item);
+}));
+
+app.put('/api/faltas/:id', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = await getFaltaById(id);
+  if (!existing) return res.status(404).json({ error: 'Falta nÃ£o encontrada' });
+
+  const updated = await updateFalta(id, {
+    nome: normalizeText(req.body.nome, existing.nome),
+    motivo: normalizeText(req.body.motivo, existing.motivo),
+    obs: normalizeText(req.body.obs, existing.obs),
+    data: normalizeText(req.body.data, existing.data),
+    hora: normalizeText(req.body.hora, existing.hora),
+    dia: normalizeText(req.body.dia, existing.dia),
+    status: normalizeText(req.body.status, existing.status),
+    precisa_reposicao: typeof req.body.precisaReposicao === 'boolean' ? req.body.precisaReposicao : Boolean(existing.precisa_reposicao),
+    reposicao_id: req.body.reposicaoId ?? existing.reposicao_id ?? null,
+    updated_by: Number(req.user.id),
+  });
+
+  const activity = await addActivity('FALTA_UPDATE', `Falta atualizada: ${updated.nome}`, { old: existing, new: updated }, req.user.id);
+  io.emit('activity', activity);
+  io.emit('falta:updated', updated);
+  res.json(updated);
+}));
+
+app.delete('/api/faltas/:id', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = await getFaltaById(id);
+  if (!existing) return res.status(404).json({ error: 'Falta nÃ£o encontrada' });
+
+  await deleteFalta(id);
+  const activity = await addActivity('FALTA_DELETE', `Falta removida: ${existing.nome}`, existing, req.user.id);
+  io.emit('activity', activity);
+  io.emit('falta:deleted', { id });
+  res.json({ success: true });
+}));
+
+app.post('/api/faltas/create-reposicoes', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const faltaIds = Array.isArray(req.body.faltaIds) ? req.body.faltaIds : [];
+  if (faltaIds.length === 0) {
+    return res.status(400).json({ error: 'Selecione pelo menos uma falta' });
+  }
+
+  const created = await createReposicoesFromFaltas(faltaIds, req.user.id);
+  if (created.length === 0) {
+    return res.status(400).json({ error: 'Nenhuma reposicao foi criada com as faltas selecionadas' });
+  }
+
+  const updatedFaltas = [];
+  for (const entry of created) {
+    const faltaAtualizada = await getFaltaById(entry.faltaId);
+    if (faltaAtualizada) {
+      updatedFaltas.push(faltaAtualizada);
+      io.emit('falta:updated', faltaAtualizada);
+    }
+
+    const reposicaoActivity = await addActivity(
+      'CREATE',
+      `Reposicao criada a partir da falta: ${entry.reposicao.nome}`,
+      entry.reposicao,
+      req.user.id
+    );
+    io.emit('activity', reposicaoActivity);
+    io.emit('reposicao:created', entry.reposicao);
+  }
+
+  const activity = await addActivity(
+    'FALTA_REPOSICAO_CREATE',
+    `${created.length} reposicao(oes) criadas a partir de faltas`,
+    { faltaIds, reposicaoIds: created.map((entry) => entry.reposicao.id) },
+    req.user.id
+  );
+  io.emit('activity', activity);
+
+  res.status(201).json({
+    createdCount: created.length,
+    faltas: updatedFaltas,
+    reposicoes: created.map((entry) => entry.reposicao),
+  });
 }));
 
 app.post('/api/reposicoes', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {

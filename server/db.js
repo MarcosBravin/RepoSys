@@ -62,6 +62,7 @@ function getCollections() {
   return {
     users: db.collection('users'),
     reposicoes: db.collection('reposicoes'),
+    faltas: db.collection('faltas'),
     activityLogs: db.collection('activity_logs'),
     notes: db.collection('notes'),
     refreshTokens: db.collection('refresh_tokens'),
@@ -71,7 +72,7 @@ function getCollections() {
 }
 
 async function ensureIndexes() {
-  const { users, reposicoes, activityLogs, notes } = getCollections();
+  const { users, reposicoes, faltas, activityLogs, notes } = getCollections();
 
   await ensureIndex(users, { id: 1 }, { unique: true, partialFilterExpression: { id: { $type: 'number' } } });
   await ensureIndex(users, { email: 1 }, { unique: true, partialFilterExpression: { email: { $type: 'string' } } });
@@ -80,6 +81,11 @@ async function ensureIndexes() {
   await ensureIndex(reposicoes, { status: 1 });
   await ensureIndex(reposicoes, { dia: 1 });
   await ensureIndex(reposicoes, { categoria: 1 });
+  await ensureIndex(faltas, { id: 1 }, { unique: true, partialFilterExpression: { id: { $type: 'number' } } });
+  await ensureIndex(faltas, { nome: 1 });
+  await ensureIndex(faltas, { status: 1 });
+  await ensureIndex(faltas, { dia: 1 });
+  await ensureIndex(faltas, { precisa_reposicao: 1 });
   await ensureIndex(activityLogs, { created_at: -1 });
   await ensureIndex(notes, { id: 1 }, { unique: true, partialFilterExpression: { id: { $type: 'string' } } });
   await ensureIndex(notes, { updated_at: -1 });
@@ -149,7 +155,7 @@ async function resetDatabaseIfRequested() {
   if (RESET_DB_ON_START === 'once' && alreadyReset === 'true') return;
 
   const db = getDb();
-  const collectionNames = ['users', 'reposicoes', 'activity_logs', 'notes', 'refresh_tokens', 'counters', 'app_meta'];
+  const collectionNames = ['users', 'reposicoes', 'faltas', 'activity_logs', 'notes', 'refresh_tokens', 'counters', 'app_meta'];
 
   for (const name of collectionNames) {
     try {
@@ -166,6 +172,11 @@ async function resetDatabaseIfRequested() {
   );
   await db.collection('counters').updateOne(
     { _id: 'reposicoes' },
+    { $set: { value: 0 } },
+    { upsert: true }
+  );
+  await db.collection('counters').updateOne(
+    { _id: 'faltas' },
     { $set: { value: 0 } },
     { upsert: true }
   );
@@ -277,6 +288,7 @@ async function backfillMissingNumericIds(collectionName) {
 async function repairLegacyDocuments() {
   await backfillMissingNumericIds('users');
   await backfillMissingNumericIds('reposicoes');
+  await backfillMissingNumericIds('faltas');
 }
 
 function mapLegacyUser(row) {
@@ -468,6 +480,7 @@ async function initializeDatabase() {
   await resetDatabaseIfRequested();
   await initializeCounter('users', 0);
   await initializeCounter('reposicoes', 0);
+  await initializeCounter('faltas', 0);
   await repairLegacyDocuments();
   await ensureIndexes();
   await migrateLegacySqliteIfNeeded();
@@ -720,6 +733,117 @@ async function deleteReposicao(id) {
   await reposicoes.deleteOne({ id: Number(id) });
 }
 
+async function listFaltas(filters = {}) {
+  const { faltas } = getCollections();
+  const query = {};
+
+  if (filters.search) {
+    const regex = new RegExp(escapeRegExp(filters.search), 'i');
+    query.$or = [{ nome: regex }, { motivo: regex }, { obs: regex }];
+  }
+  if (filters.status && filters.status !== 'TODOS') {
+    query.status = filters.status;
+  }
+  if (filters.dia && filters.dia !== 'TODOS') {
+    query.dia = filters.dia;
+  }
+  if (filters.precisaReposicao === true) {
+    query.precisa_reposicao = true;
+  }
+
+  const rows = await faltas.find(query).toArray();
+  return rows.sort((a, b) => {
+    const dateCompare = String(b.data || '').localeCompare(String(a.data || ''));
+    if (dateCompare !== 0) return dateCompare;
+    return a.nome.localeCompare(b.nome, 'pt-BR', { sensitivity: 'base' });
+  });
+}
+
+async function getFaltaById(id) {
+  const { faltas } = getCollections();
+  return faltas.findOne({ id: Number(id) });
+}
+
+async function createFalta(data) {
+  const { faltas } = getCollections();
+  const now = new Date().toISOString();
+  const id = await getNextSequence('faltas');
+  const item = {
+    id,
+    nome: data.nome,
+    motivo: data.motivo,
+    obs: data.obs,
+    data: data.data,
+    hora: data.hora,
+    dia: data.dia,
+    status: data.status,
+    precisa_reposicao: Boolean(data.precisaReposicao),
+    reposicao_id: data.reposicaoId ?? null,
+    created_by: Number(data.userId),
+    updated_by: Number(data.userId),
+    created_at: now,
+    updated_at: now,
+  };
+
+  await faltas.insertOne(item);
+  return item;
+}
+
+async function updateFalta(id, updates) {
+  const { faltas } = getCollections();
+  const next = {
+    ...updates,
+    updated_at: new Date().toISOString(),
+  };
+
+  await faltas.updateOne({ id: Number(id) }, { $set: next });
+  return faltas.findOne({ id: Number(id) });
+}
+
+async function deleteFalta(id) {
+  const { faltas } = getCollections();
+  await faltas.deleteOne({ id: Number(id) });
+}
+
+async function createReposicoesFromFaltas(faltaIds = [], userId) {
+  const normalizedIds = Array.from(new Set(faltaIds.map(Number).filter((value) => Number.isFinite(value))));
+  if (normalizedIds.length === 0) return [];
+
+  const { faltas } = getCollections();
+  const rows = await faltas.find({ id: { $in: normalizedIds } }).toArray();
+  const created = [];
+
+  for (const falta of rows) {
+    if (!falta.precisa_reposicao || falta.reposicao_id) {
+      continue;
+    }
+
+    const horarioParts = [falta.data, falta.hora].filter(Boolean).join(' ');
+    const reposicao = await createReposicao({
+      nome: falta.nome,
+      obs: [falta.motivo, falta.obs, `Gerada a partir da falta #${falta.id}`].filter(Boolean).join(' | '),
+      horario: horarioParts,
+      status: 'PENDENTE',
+      categoria: 'FALTA',
+      dia: falta.dia || 'SEGUNDA',
+      userId,
+    });
+
+    await updateFalta(falta.id, {
+      status: 'REPOSICAO_CRIADA',
+      reposicao_id: reposicao.id,
+      updated_by: Number(userId),
+    });
+
+    created.push({
+      faltaId: falta.id,
+      reposicao,
+    });
+  }
+
+  return created;
+}
+
 async function computeStats() {
   const { reposicoes } = getCollections();
   const rows = await reposicoes.find({}).toArray();
@@ -779,17 +903,22 @@ function escapeRegExp(value) {
 module.exports = {
   addActivity,
   computeStats,
+  createFalta,
   createNote,
+  createReposicoesFromFaltas,
   createReposicao,
   createUser,
+  deleteFalta,
   deleteNote,
   deleteReposicao,
+  getFaltaById,
   getRecentActivity,
   getReposicaoById,
   getUserByEmail,
   getUserById,
   getNoteById,
   initializeDatabase,
+  listFaltas,
   listNotes,
   listReposicoes,
   listUsers,
@@ -799,6 +928,7 @@ module.exports = {
   getRefreshToken,
   saveRefreshToken,
   sanitizeUser,
+  updateFalta,
   updateNote,
   updateReposicao,
   updateUser,

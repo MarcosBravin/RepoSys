@@ -8,6 +8,7 @@ import Header from './components/Header';
 import Dashboard from './pages/Dashboard';
 import Tabela from './pages/Tabela';
 import Agenda from './pages/Agenda';
+import Faltas from './pages/Faltas';
 import Login from './pages/Login';
 import Users from './pages/Users';
 import Notes from './pages/Notes';
@@ -33,6 +34,7 @@ export default function App() {
   const [activityFeed, setActivityFeed] = useState([]);
   const [pendingItems, setPendingItems] = useState([]);
   const [realtimeUpdates, setRealtimeUpdates] = useState(null);
+  const [faltasRealtimeEvent, setFaltasRealtimeEvent] = useState(null);
   const [notesRealtimeEvent, setNotesRealtimeEvent] = useState(null);
   const [toast, setToast] = useState({ open: false, message: '', severity: 'info' });
   const [user, setUser] = useState(null);
@@ -83,6 +85,7 @@ export default function App() {
     setActivityFeed([]);
     setPendingItems([]);
     setRealtimeUpdates(null);
+    setFaltasRealtimeEvent(null);
     setNotesRealtimeEvent(null);
     setConnected(false);
     setPage('dashboard');
@@ -172,6 +175,18 @@ export default function App() {
     socket.on('reposicao:deleted', (data) => {
       setRealtimeUpdates({ type: 'deleted', data });
       refreshStats();
+    });
+
+    socket.on('falta:created', (data) => {
+      setFaltasRealtimeEvent({ type: 'created', data, at: Date.now() });
+    });
+
+    socket.on('falta:updated', (data) => {
+      setFaltasRealtimeEvent({ type: 'updated', data, at: Date.now() });
+    });
+
+    socket.on('falta:deleted', (data) => {
+      setFaltasRealtimeEvent({ type: 'deleted', data, at: Date.now() });
     });
 
     socket.on('note:created', (data) => {
@@ -335,6 +350,13 @@ export default function App() {
             {page === 'agenda' && (
               <Agenda
                 realtimeUpdates={realtimeUpdates}
+                permissions={permissions}
+              />
+            )}
+            {page === 'faltas' && (
+              <Faltas
+                searchValue={search}
+                realtimeEvent={faltasRealtimeEvent}
                 permissions={permissions}
               />
             )}

@@ -102,6 +102,12 @@ export const api = {
   remove: (id) => client.delete(`/reposicoes/${id}`).then((r) => r.data),
   getStats: () => client.get('/stats').then((r) => r.data),
   getActivity: () => client.get('/activity').then((r) => r.data),
+  getFaltas: (params = {}) => client.get('/faltas', { params }).then((r) => r.data),
+  getFalta: (id) => client.get(`/faltas/${id}`).then((r) => r.data),
+  createFalta: (data) => client.post('/faltas', data).then((r) => r.data),
+  updateFalta: (id, data) => client.put(`/faltas/${id}`, data).then((r) => r.data),
+  removeFalta: (id) => client.delete(`/faltas/${id}`).then((r) => r.data),
+  createReposicoesFromFaltas: (faltaIds) => client.post('/faltas/create-reposicoes', { faltaIds }).then((r) => r.data),
   getUsers: () => client.get('/users').then((r) => r.data),
   createUser: (data) => client.post('/users', data).then((r) => r.data),
   updateUser: (id, data) => client.put(`/users/${id}`, data).then((r) => r.data),
@@ -140,6 +146,7 @@ export const STATUS_CONFIG = {
 };
 
 export const CATEGORIA_CONFIG = {
+  FALTA: { color: '#F97316' },
   'COMPLEMENTAÇÃO': { color: '#60A5FA' },
   'TEM DOCUMENTO': { color: '#34D399' },
   AGUARDANDO: { color: '#F59E0B' },
@@ -150,6 +157,12 @@ export const CATEGORIA_CONFIG = {
 };
 
 export const DIAS = ['SEGUNDA', 'TERÇA', 'QUARTA', 'QUINTA', 'SEXTA', 'SÁBADO'];
+
+export const FALTA_STATUS_CONFIG = {
+  ABERTA: { label: 'Aberta', color: '#F59E0B', bg: 'rgba(245,158,11,0.12)' },
+  JUSTIFICADA: { label: 'Justificada', color: '#22C55E', bg: 'rgba(34,197,94,0.12)' },
+  REPOSICAO_CRIADA: { label: 'Reposicao criada', color: '#1E6BC4', bg: 'rgba(30,107,196,0.15)' },
+};
 
 const DIAS_POR_INDICE = ['DOMINGO', 'SEGUNDA', 'TERÇA', 'QUARTA', 'QUINTA', 'SEXTA', 'SÁBADO'];
 

@@ -74,6 +74,7 @@ function BarSegment({ label, value, total, color, colors }) {
 }
 
 const CAT_COLORS = {
+  FALTA: '#F97316',
   'COMPLEMENTAÇÃO': '#60A5FA',
   'TEM DOCUMENTO': '#34D399',
   AGUARDANDO: '#F59E0B',
@@ -103,6 +104,10 @@ export default function Dashboard({ stats, activityFeed }) {
     CREATE: { icon: <TrendingUpIcon />, color: COLORS.sim },
     UPDATE: { icon: <TaskAltIcon />, color: COLORS.secondary },
     DELETE: { icon: <DescriptionIcon />, color: '#EF4444' },
+    FALTA_CREATE: { icon: <DescriptionIcon />, color: COLORS.pendente },
+    FALTA_UPDATE: { icon: <TaskAltIcon />, color: COLORS.secondary },
+    FALTA_DELETE: { icon: <DescriptionIcon />, color: '#EF4444' },
+    FALTA_REPOSICAO_CREATE: { icon: <TrendingUpIcon />, color: COLORS.primaryLight },
     LOGIN: { icon: <CheckCircleIcon />, color: COLORS.primaryLight },
     USER_CREATE: { icon: <CheckCircleIcon />, color: COLORS.secondary },
     USER_UPDATE: { icon: <TaskAltIcon />, color: COLORS.pendente },
