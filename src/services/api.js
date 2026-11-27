@@ -106,18 +106,6 @@ export const api = {
   getPacotesAulaFranquias: () => client.get('/pacotes-aula/franquias').then((r) => r.data),
   getPacotesAula: (params) => client.get('/pacotes-aula', { params }).then((r) => r.data),
   atualizarPacotesAula: (params) => client.post('/pacotes-aula/atualizar', params).then((r) => r.data),
-  importarBasePacotesAula: (formData) =>
-    client.post('/pacotes-aula/base/importar', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    }).then((r) => r.data),
-  importarPlanilhaGestaoPacotes: (formData) =>
-    client.post('/pacotes-aula/importar-gestao', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    }).then((r) => r.data),
-  fecharBasePacotesMoveEdu: (data) => client.post('/pacotes-aula/base/fechar-moveedu', data).then((r) => r.data),
-  configurarBasePacotesAula: (data) => client.put('/pacotes-aula/base', data).then((r) => r.data),
-  removerBasePacotesAula: (params) => client.delete('/pacotes-aula/base', { params }).then((r) => r.data),
-  configurarInglesPacotesAula: (data) => client.put('/pacotes-aula/config-ingles', data).then((r) => r.data),
   getFaltas: (params = {}) => client.get('/faltas', { params }).then((r) => r.data),
   getFalta: (id) => client.get(`/faltas/${id}`).then((r) => r.data),
   createFalta: (data) => client.post('/faltas', data).then((r) => r.data),

@@ -89,20 +89,11 @@ Variáveis principais:
 - `IMPORT_LEGACY_JSON`
 - `MOVEEDU_BASE_URL` (opcional; a tela de login também permite Produção, Homologação ou Beta)
 
-### Pacotes de aula e Regra da Base Fixa Mensal
+### Pacotes de aula via MoveEdu
 
 Na tela de login, escolha **MoveEdu** e entre com seu código e senha. O usuário `G100853` recebe perfil `admin`; outros logins MoveEdu recebem perfil `viewer`. A senha é enviada somente ao backend para autenticação e não é armazenada.
 
-Na tela **Pacotes de Aula**, o sistema aplica a regra oficial da **Base Fixa Mensal** (coleção `pacotes_base_mensal` + `pacotes_aula`):
-
-1. **Base fixa no início do mês (`Ativos + Inativos`):**
-   - No dia 1º, você pode importar a planilha de **Comercial → Contrato** filtrada por status contendo `"ativ"` (`Ativo` + `Inativo`), informar a quantidade oficial do dia 1º manualmente ou deixar o sistema congelar a base automaticamente na 1ª sincronização do mês com o MoveEdu.
-2. **Permanência até o final do mês:**
-   - Alunos da base inicial que forem **Concluídos** ou **Cancelados** durante o mês continuam sendo consultados e permanecem na contagem da Base Fixa até o fechamento do mês.
-3. **Isolamento de Alunos Novos:**
-   - Alunos matriculados dentro do próprio mês (`Aluno Novo = Sim`) ficam disponíveis em aba separada para acompanhamento, sem entrar no denominador da Base nem na `%` de Pacote daquele mês.
-4. **Atualização via MoveEdu ou Planilha:**
-   - É possível sincronizar em tempo real pelo MoveEdu (com barra de progresso via Socket.IO) ou importar a planilha de *Pedagógico → Gestão de Pacotes* (`.xlsx`/`.xls`) cruzando automaticamente com a Base Fixa travada.
+Na opção **Pacotes de Aula**, selecione a franquia e o mês e use **Atualizar dados** para buscar os dados no MoveEdu. A resposta é guardada na coleção MongoDB `pacotes_aula`; as próximas consultas leem essa cópia local. Se uma atualização falhar, o snapshot anterior permanece. A sessão de acesso à API MoveEdu fica apenas na memória do backend, então é necessário entrar novamente depois que o servidor for reiniciado.
 
 ## Instalação
 

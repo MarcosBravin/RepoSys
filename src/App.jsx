@@ -38,7 +38,6 @@ export default function App() {
   const [realtimeUpdates, setRealtimeUpdates] = useState(null);
   const [faltasRealtimeEvent, setFaltasRealtimeEvent] = useState(null);
   const [notesRealtimeEvent, setNotesRealtimeEvent] = useState(null);
-  const [pacotesRealtimeEvent, setPacotesRealtimeEvent] = useState(null);
   const [toast, setToast] = useState({ open: false, message: '', severity: 'info' });
   const [user, setUser] = useState(null);
   const [booting, setBooting] = useState(true);
@@ -206,14 +205,6 @@ export default function App() {
 
     socket.on('auditoria:imported', (summary) => {
       refreshStats();
-    });
-
-    socket.on('pacotes:sync-progress', (data) => {
-      setPacotesRealtimeEvent({ type: 'progress', ...data, at: Date.now() });
-    });
-
-    socket.on('pacotes:updated', (data) => {
-      setPacotesRealtimeEvent({ type: 'updated', ...data, at: Date.now() });
     });
 
     socket.on('connect_error', (error) => {
@@ -385,15 +376,7 @@ export default function App() {
                 showToast={showToast}
               />
             )}
-            {page === 'pacotes-aula' && (
-              <PacotesAula
-                user={user}
-                permissions={permissions}
-                searchValue={search}
-                realtimeEvent={pacotesRealtimeEvent}
-                showToast={showToast}
-              />
-            )}
+            {page === 'pacotes-aula' && <PacotesAula user={user} showToast={showToast} />}
             {page === 'notes' && (
               <Notes searchValue={search} user={user} realtimeEvent={notesRealtimeEvent} />
             )}
