@@ -7,6 +7,7 @@ const os = require('os');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 const {
   addActivity,
@@ -23,24 +24,40 @@ const {
   deleteRefreshTokensByUserId,
   getFaltaById,
   getRefreshToken,
+  getPacoteAulaSnapshot,
   getRecentActivity,
   getReposicaoById,
   saveRefreshToken,
+  saveMoveEduFranchises,
+  saveMoveEduFaltasSnapshot,
+  savePacoteAulaSnapshot,
   getUserByEmail,
   getUserById,
   getNoteById,
   initializeDatabase,
+  listAuditoria,
   listFaltas,
   listNotes,
   listReposicoes,
   listUsers,
   normalizeText,
   sanitizeUser,
+  saveAuditoriaBatch,
+  syncFaltasFromAuditoria,
   updateFalta,
   updateNote,
   updateReposicao,
   updateUser,
 } = require('./db');
+const { loginMoveEdu, syncPackageSnapshot } = require('./moveedu');
+
+const multer = require('multer');
+const XLSX = require('xlsx');
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+});
 
 const app = express();
 const server = http.createServer(app);
@@ -53,6 +70,7 @@ const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'reposys-dev-refres
 const JWT_REFRESH_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || '30d';
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || process.env.ALLOWED_ORIGINS || '*';
 const NODE_ENV = process.env.NODE_ENV || 'development';
+const moveEduSessions = new Map();
 
 function buildAllowedOrigins() {
   if (FRONTEND_ORIGIN === '*') return '*';
@@ -257,9 +275,96 @@ app.post('/api/auth/login', asyncHandler(async (req, res) => {
   res.json({ token, refreshToken, user: safeUser });
 }));
 
+app.post('/api/auth/moveedu/login', asyncHandler(async (req, res) => {
+  const username = normalizeText(req.body.username).toUpperCase();
+  const password = String(req.body.password || '');
+  if (!username || !password) return res.status(400).json({ error: 'Usuário MoveEdu e senha são obrigatórios' });
+
+  let session;
+  try {
+    session = await loginMoveEdu(username, password, req.body.ambiente);
+  } catch (error) {
+    return res.status(401).json({ error: error.message || 'Não foi possível autenticar no MoveEdu.' });
+  }
+
+  const email = `${username.toLowerCase()}@moveedu.local`;
+  const role = username === 'G100853' ? 'admin' : 'viewer';
+  let user = await getUserByEmail(email);
+  if (!user) {
+    user = await createUser({
+      nome: session.nome,
+      email,
+      password: crypto.randomBytes(36).toString('hex'),
+      role,
+      ativo: true,
+    });
+  } else {
+    await updateUser(user.id, { nome: session.nome, role, ativo: true });
+    user = await getUserByEmail(email);
+  }
+
+  await saveMoveEduFranchises(user.id, session.franchises);
+  moveEduSessions.set(Number(user.id), session);
+
+  const safeUser = sanitizeUser(user);
+  const token = signToken(safeUser);
+  const refreshToken = signRefreshToken(safeUser);
+  await deleteRefreshTokensByUserId(safeUser.id);
+  await saveRefreshToken({ token: refreshToken, userId: safeUser.id, expiresAt: parseExpiresAt(refreshToken) });
+  const activity = await addActivity('LOGIN', `Login MoveEdu realizado por ${username}`, { role, provider: 'moveedu' }, safeUser.id);
+  io.emit('activity', activity);
+  res.json({ token, refreshToken, user: safeUser, franquias: session.franchises, autenticadoMoveEdu: true });
+}));
+
 app.get('/api/auth/me', authRequired, (req, res) => {
   res.json(req.user);
 });
+
+app.get('/api/pacotes-aula/franquias', authRequired, asyncHandler(async (req, res) => {
+  const user = await getUserById(req.user.id);
+  res.json(Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises : []);
+}));
+
+app.get('/api/pacotes-aula', authRequired, asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.query.codigoFranquia);
+  const mes = Number(req.query.mes);
+  const ano = Number(req.query.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+  const user = await getUserById(req.user.id);
+  const allowed = Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises.map((item) => Number(item.codigoFranquia)) : [];
+  if (allowed.length ? !allowed.includes(codigoFranquia) : req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Sem acesso a esta franquia.' });
+  }
+  const snapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+  if (!snapshot) return res.json(null);
+  res.json(snapshot);
+}));
+
+app.post('/api/pacotes-aula/atualizar', authRequired, requireRoles('admin'), asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.body.codigoFranquia);
+  const mes = Number(req.body.mes);
+  const ano = Number(req.body.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+  const session = moveEduSessions.get(Number(req.user.id));
+  if (!session) return res.status(409).json({ error: 'A sessão MoveEdu expirou. Entre novamente com seu usuário MoveEdu para atualizar.' });
+
+  const synchronized = await syncPackageSnapshot(session, codigoFranquia, mes, ano);
+  const moveEduFaltas = synchronized.faltasMoveEdu || [];
+  const snapshot = { ...synchronized };
+  delete snapshot.faltasMoveEdu;
+  await saveMoveEduFaltasSnapshot(codigoFranquia, moveEduFaltas, snapshot.ultimaSincronizacaoEm, mes, ano);
+  await savePacoteAulaSnapshot(snapshot);
+  io.emit('falta:updated', { origem: 'MOVEEDU', codigoFranquia, total: moveEduFaltas.length });
+  const activity = await addActivity('MOVEEDU_SYNC', `Pacotes de aula atualizados para a franquia ${codigoFranquia}`, {
+    codigoFranquia, mes, ano, totalFormacoes: snapshot.resumo.totalFormacoes,
+  }, req.user.id);
+  io.emit('activity', activity);
+  res.json(snapshot);
+}));
 
 app.post('/api/auth/refresh', asyncHandler(async (req, res) => {
   const refreshToken = String(req.body.refreshToken || '');
@@ -528,12 +633,18 @@ app.get('/api/reposicoes/:id', authRequired, asyncHandler(async (req, res) => {
 }));
 
 app.get('/api/faltas', authRequired, asyncHandler(async (req, res) => {
+  const user = await getUserById(req.user.id);
+  const moveEduFranchiseIds = Array.isArray(user?.moveedu_franchises)
+    ? user.moveedu_franchises.map((item) => Number(item.codigoFranquia))
+    : (req.user.role === 'admin' ? null : []);
   const rows = await listFaltas({
     search: normalizeText(req.query.search),
     status: normalizeText(req.query.status),
     dia: normalizeText(req.query.dia),
+    mes: Number(req.query.mes),
+    ano: Number(req.query.ano),
     precisaReposicao: normalizeText(req.query.precisaReposicao).toLowerCase() === 'true',
-  });
+  }, moveEduFranchiseIds);
   res.json(rows);
 }));
 
@@ -608,7 +719,8 @@ app.post('/api/faltas/create-reposicoes', authRequired, requireRoles('admin', 'm
     return res.status(400).json({ error: 'Selecione pelo menos uma falta' });
   }
 
-  const created = await createReposicoesFromFaltas(faltaIds, req.user.id);
+  const reposicao = req.body.reposicao && typeof req.body.reposicao === 'object' ? req.body.reposicao : {};
+  const created = await createReposicoesFromFaltas(faltaIds, req.user.id, reposicao);
   if (created.length === 0) {
     return res.status(400).json({ error: 'Nenhuma reposicao foi criada com as faltas selecionadas' });
   }
@@ -705,6 +817,359 @@ app.get('/api/stats', authRequired, asyncHandler(async (_req, res) => {
 
 app.get('/api/activity', authRequired, asyncHandler(async (_req, res) => {
   res.json(await getRecentActivity(50));
+}));
+
+function normalizeHeaderKey(key = '') {
+  return String(key || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function findColIndex(headers = [], aliases = []) {
+  const normalizedHeaders = headers.map(normalizeHeaderKey);
+  for (const alias of aliases) {
+    const cleanAlias = normalizeHeaderKey(alias);
+    const idx = normalizedHeaders.findIndex(
+      (h) => h === cleanAlias || h.includes(cleanAlias)
+    );
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
+
+function parseNumericValue(val, fallback = 0) {
+  if (val === null || val === undefined || val === '') return fallback;
+  if (typeof val === 'number') return isNaN(val) ? fallback : val;
+  const cleaned = String(val).replace(/%/g, '').replace(',', '.').trim();
+  const num = parseFloat(cleaned);
+  return isNaN(num) ? fallback : num;
+}
+
+function inferTurnoFromHours(horasStr = '') {
+  if (!horasStr) return 'Tarde';
+  const match = String(horasStr).match(/(\d{1,2}):\d{2}/);
+  if (!match) return 'Tarde';
+  const h = parseInt(match[1], 10);
+  if (h < 12) return 'Manhã';
+  if (h < 18) return 'Tarde';
+  return 'Noite';
+}
+
+function parseAndClassifyPlanilha(buffer) {
+  const workbook = XLSX.read(buffer, { type: 'buffer' });
+  const sheetName = workbook.SheetNames[0];
+  if (!sheetName) {
+    throw new Error('A planilha não contém nenhuma aba.');
+  }
+
+  const sheet = workbook.Sheets[sheetName];
+  const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: false });
+
+  if (!rawRows || rawRows.length === 0) {
+    throw new Error('A planilha está vazia.');
+  }
+
+  let headerIdx = rawRows.findIndex((r) =>
+    Array.isArray(r) && r.some((c) => normalizeHeaderKey(c).includes('contrato'))
+  );
+  if (headerIdx === -1) headerIdx = 0;
+
+  const headers = (rawRows[headerIdx] || []).map((h) => String(h || '').trim());
+
+  const colContrato = findColIndex(headers, ['contrato', 'codigo', 'matricula']);
+  const colAluno = findColIndex(headers, ['aluno', 'nome aluno', 'nome']);
+  const colEducador = findColIndex(headers, ['educador', 'professor', 'instrutor']);
+  const colPresencas = findColIndex(headers, ['presencas', 'presenca']);
+  const colFaltas = findColIndex(headers, ['faltas', 'falta']);
+  const colReposicoes = findColIndex(headers, ['reposicoes', 'reposicao']);
+  const colQtdAulaRealizada = findColIndex(headers, ['qtd aula realizada', 'aulas realizadas', 'aula realizada', 'qtd aulas realizadas']);
+  const colEstimativa = findColIndex(headers, ['estimativa conclusao aulas', 'estimativa conclusao', 'estimativa']);
+  const colAulaSemanal = findColIndex(headers, ['aula semanal realizada', 'aula semanal']);
+  const colPercentPresenca = findColIndex(headers, ['% presenca', 'percentual presenca', 'presenca %', '% pres']);
+  const colDiasAgendamento = findColIndex(headers, ['dias agendamento', 'dia agendamento', 'dias', 'dia']);
+  const colHorasAgendamento = findColIndex(headers, ['horas agendamento', 'hora agendamento', 'horario', 'horas']);
+  const colTelefoneAluno = findColIndex(headers, ['telefone aluno', 'telefone', 'celular aluno', 'celular', 'whatsapp aluno', 'whatsapp']);
+  const colTelefoneResp = findColIndex(headers, ['telefone responsavel', 'celular responsavel', 'whatsapp responsavel']);
+  const colTurno = findColIndex(headers, ['turno']);
+  const colStatusContrato = findColIndex(headers, ['status contrato', 'status']);
+  const colAlunoNovo = findColIndex(headers, ['aluno novo']);
+  const colPercentualPacote = findColIndex(headers, ['percentual pacote', '% pacote']);
+  const colQtdAulaExtra = findColIndex(headers, ['qtd aula extra', 'aula extra']);
+  const colQtdAgendamento = findColIndex(headers, ['qtd agendamento', 'agendamentos']);
+  const colFormacao = findColIndex(headers, ['formacao']);
+  const colStatusFormacao = findColIndex(headers, ['status formacao']);
+  const colCursos = findColIndex(headers, ['cursos', 'curso']);
+
+  if (colContrato === -1 && colAluno === -1) {
+    throw new Error('Não foi possível identificar as colunas obrigatórias (Contrato ou Aluno).');
+  }
+
+  const items = [];
+
+  for (let i = headerIdx + 1; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    if (!row || !Array.isArray(row) || row.length === 0) continue;
+
+    const rawContrato = colContrato !== -1 ? row[colContrato] : null;
+    const rawAluno = colAluno !== -1 ? row[colAluno] : null;
+
+    if (!rawContrato && !rawAluno) continue;
+
+    const contratoStr = normalizeText(rawContrato);
+    const alunoStr = normalizeText(rawAluno);
+
+    if (contratoStr.toLowerCase().startsWith('nome escola:') || contratoStr.toLowerCase().startsWith('total:')) {
+      continue;
+    }
+    if (!alunoStr && isNaN(Number(contratoStr))) {
+      continue;
+    }
+
+    const educador = colEducador !== -1 ? normalizeText(row[colEducador]) : '';
+    const presencas = colPresencas !== -1 ? parseNumericValue(row[colPresencas], 0) : 0;
+    const faltas = colFaltas !== -1 ? parseNumericValue(row[colFaltas], 0) : 0;
+    const reposicoes = colReposicoes !== -1 ? parseNumericValue(row[colReposicoes], 0) : 0;
+    const qtdAulaRealizada = colQtdAulaRealizada !== -1 ? parseNumericValue(row[colQtdAulaRealizada], 0) : 0;
+    const estimativaConclusao = colEstimativa !== -1 ? normalizeText(row[colEstimativa]) : '';
+    const aulaSemanal = colAulaSemanal !== -1 ? normalizeText(row[colAulaSemanal]) : '';
+    const percentPresenca = colPercentPresenca !== -1 ? parseNumericValue(row[colPercentPresenca], 0) : 0;
+    const diasAgendamento = colDiasAgendamento !== -1 ? normalizeText(row[colDiasAgendamento]) : '';
+    const horasAgendamento = colHorasAgendamento !== -1 ? normalizeText(row[colHorasAgendamento]) : '';
+    const telefoneAluno = colTelefoneAluno !== -1 ? normalizeText(row[colTelefoneAluno]) : '';
+    const telefoneResp = colTelefoneResp !== -1 ? normalizeText(row[colTelefoneResp]) : '';
+    let turno = colTurno !== -1 ? normalizeText(row[colTurno]) : '';
+    if (!turno && horasAgendamento) {
+      turno = inferTurnoFromHours(horasAgendamento);
+    }
+
+    // 1. Faltas Líquidas
+    const faltasLiquidas = Math.max(0, faltas - reposicoes);
+
+    // 2. Diferencial de Retenção Didática (Falsa Presença)
+    const deltaRetencao = presencas - qtdAulaRealizada;
+
+    // 3. Classificação do Aluno
+    const normEstimativa = normalizeHeaderKey(estimativaConclusao);
+    const normSemanal = normalizeHeaderKey(aulaSemanal);
+
+    const isCritico = percentPresenca === 0 || normEstimativa === 'nao realizou aula no mes';
+    const isAlertaFrequencia = percentPresenca < 75 && faltasLiquidas > 0;
+    const isAtrasoCurricular = normEstimativa === 'abaixo do estimado' || normEstimativa === 'muito abaixo do estimado';
+    const isRetencaoSala = deltaRetencao > 0;
+    const isPendenciaSemanal = normSemanal === 'nao';
+
+    let classificacao = 'EM_DIA';
+    if (isCritico) {
+      classificacao = 'CRITICO';
+    } else if (isAlertaFrequencia) {
+      classificacao = 'ALERTA_FREQUENCIA';
+    } else if (isAtrasoCurricular) {
+      classificacao = 'ATRASO_CURRICULAR';
+    } else if (isRetencaoSala) {
+      classificacao = 'RETENCAO_SALA';
+    } else if (isPendenciaSemanal) {
+      classificacao = 'PENDENCIA_SEMANAL';
+    } else {
+      classificacao = 'EM_DIA';
+    }
+
+    items.push({
+      contrato: contratoStr || String(items.length + 1),
+      aluno: alunoStr || 'Aluno sem nome',
+      educador,
+      status_contrato: colStatusContrato !== -1 ? normalizeText(row[colStatusContrato], 'Ativo') : 'Ativo',
+      aluno_novo: colAlunoNovo !== -1 ? normalizeText(row[colAlunoNovo], 'Não') : 'Não',
+      percentual_pacote: colPercentualPacote !== -1 ? parseNumericValue(row[colPercentualPacote], 0) : 0,
+      qtd_aula_realizada: qtdAulaRealizada,
+      qtd_aula_extra: colQtdAulaExtra !== -1 ? parseNumericValue(row[colQtdAulaExtra], 0) : 0,
+      qtd_agendamento: colQtdAgendamento !== -1 ? parseNumericValue(row[colQtdAgendamento], 0) : 0,
+      formacao: colFormacao !== -1 ? normalizeText(row[colFormacao]) : '',
+      status_formacao: colStatusFormacao !== -1 ? normalizeText(row[colStatusFormacao]) : '',
+      cursos: colCursos !== -1 ? normalizeText(row[colCursos]) : '',
+      dias_agendamento: diasAgendamento,
+      horas_agendamento: horasAgendamento,
+      estimativa_conclusao: estimativaConclusao,
+      aula_semanal_realizada: aulaSemanal,
+      presencas,
+      faltas,
+      reposicoes,
+      percentual_presenca: percentPresenca,
+      faltas_liquidas: faltasLiquidas,
+      delta_retencao: deltaRetencao,
+      classificacao,
+      risco_critico: isCritico,
+      alerta_frequencia: isAlertaFrequencia,
+      atraso_curricular: isAtrasoCurricular,
+      retencao_sala: isRetencaoSala,
+      pendencia_semanal: isPendenciaSemanal,
+      em_dia: classificacao === 'EM_DIA',
+      telefone_aluno: telefoneAluno,
+      telefone_responsavel: telefoneResp,
+      turno,
+    });
+  }
+
+  return items;
+}
+
+app.post('/api/importacao/planilha', authRequired, requireRoles('admin', 'manager'), upload.any(), asyncHandler(async (req, res) => {
+  const uploadedFiles = req.files || (req.file ? [req.file] : []);
+  if (!uploadedFiles || uploadedFiles.length === 0) {
+    return res.status(400).json({ error: 'Nenhum arquivo enviado. Selecione uma ou duas planilhas (.xlsx ou .xls).' });
+  }
+
+  // Parse all uploaded files
+  const fileResults = [];
+  const parseErrors = [];
+
+  for (const file of uploadedFiles) {
+    try {
+      const parsedItems = parseAndClassifyPlanilha(file.buffer);
+      if (parsedItems && parsedItems.length > 0) {
+        fileResults.push({ name: file.originalname, items: parsedItems });
+      }
+    } catch (err) {
+      parseErrors.push(`${file.originalname}: ${err.message}`);
+    }
+  }
+
+  if (fileResults.length === 0) {
+    return res.status(400).json({
+      error: `Não foi possível extrair dados válidos dos arquivos enviados. ${parseErrors.join(' | ')}`,
+    });
+  }
+
+  // Cruzar dados entre as planilhas enviadas usando Contrato como chave
+  const mergedMap = new Map();
+
+  for (const result of fileResults) {
+    for (const item of result.items) {
+      const contrato = String(item.contrato || '').trim();
+      if (!contrato) continue;
+
+      if (!mergedMap.has(contrato)) {
+        mergedMap.set(contrato, { ...item });
+      } else {
+        const prev = mergedMap.get(contrato);
+        const merged = {
+          ...prev,
+          ...item,
+          aluno: (item.aluno && item.aluno !== 'Aluno sem nome') ? item.aluno : prev.aluno,
+          educador: item.educador || prev.educador,
+          dias_agendamento: item.dias_agendamento || prev.dias_agendamento,
+          horas_agendamento: item.horas_agendamento || prev.horas_agendamento,
+          estimativa_conclusao: item.estimativa_conclusao || prev.estimativa_conclusao,
+          aula_semanal_realizada: item.aula_semanal_realizada || prev.aula_semanal_realizada,
+          formacao: item.formacao || prev.formacao,
+          status_formacao: item.status_formacao || prev.status_formacao,
+          cursos: item.cursos || prev.cursos,
+          telefone_aluno: item.telefone_aluno || prev.telefone_aluno,
+          telefone_responsavel: item.telefone_responsavel || prev.telefone_responsavel,
+          turno: item.turno || prev.turno,
+          qtd_aula_realizada: Math.max(item.qtd_aula_realizada || 0, prev.qtd_aula_realizada || 0),
+          presencas: Math.max(item.presencas || 0, prev.presencas || 0),
+          faltas: Math.max(item.faltas || 0, prev.faltas || 0),
+          reposicoes: Math.max(item.reposicoes || 0, prev.reposicoes || 0),
+          percentual_presenca: item.percentual_presenca || prev.percentual_presenca,
+        };
+
+        // Recalcular regras analíticas no registro cruzado
+        const faltasLiquidas = Math.max(0, merged.faltas - merged.reposicoes);
+        const deltaRetencao = merged.presencas - merged.qtd_aula_realizada;
+        const normEstimativa = normalizeHeaderKey(merged.estimativa_conclusao);
+        const normSemanal = normalizeHeaderKey(merged.aula_semanal_realizada);
+
+        const isCritico = merged.percentual_presenca === 0 || normEstimativa === 'nao realizou aula no mes';
+        const isAlertaFrequencia = merged.percentual_presenca < 75 && faltasLiquidas > 0;
+        const isAtrasoCurricular = normEstimativa === 'abaixo do estimado' || normEstimativa === 'muito abaixo do estimado';
+        const isRetencaoSala = deltaRetencao > 0;
+        const isPendenciaSemanal = normSemanal === 'nao';
+
+        let classificacao = 'EM_DIA';
+        if (isCritico) classificacao = 'CRITICO';
+        else if (isAlertaFrequencia) classificacao = 'ALERTA_FREQUENCIA';
+        else if (isAtrasoCurricular) classificacao = 'ATRASO_CURRICULAR';
+        else if (isRetencaoSala) classificacao = 'RETENCAO_SALA';
+        else if (isPendenciaSemanal) classificacao = 'PENDENCIA_SEMANAL';
+
+        merged.faltas_liquidas = faltasLiquidas;
+        merged.delta_retencao = deltaRetencao;
+        merged.classificacao = classificacao;
+        merged.risco_critico = isCritico;
+        merged.alerta_frequencia = isAlertaFrequencia;
+        merged.atraso_curricular = isAtrasoCurricular;
+        merged.retencao_sala = isRetencaoSala;
+        merged.pendencia_semanal = isPendenciaSemanal;
+        merged.em_dia = classificacao === 'EM_DIA';
+
+        mergedMap.set(contrato, merged);
+      }
+    }
+  }
+
+  const items = Array.from(mergedMap.values());
+
+  // 1. Salvar lote na collection de auditoria (upsert cruzado)
+  await saveAuditoriaBatch(items, req.user.id);
+
+  // 2. Sincronizar faltas pendentes
+  const faltasCriadas = await syncFaltasFromAuditoria(req.user.id);
+
+  // 3. Montar resumo de retorno
+  const total = items.length;
+  const emDia = items.filter((d) => d.classificacao === 'EM_DIA').length;
+  const faltasPendentes = items.filter((d) => d.faltas_liquidas > 0).length;
+  const retencaoSala = items.filter((d) => d.delta_retencao > 0).length;
+  const criticos = items.filter((d) => d.classificacao === 'CRITICO').length;
+  const atrasoCurricular = items.filter((d) => d.classificacao === 'ATRASO_CURRICULAR').length;
+  const alertaFrequencia = items.filter((d) => d.classificacao === 'ALERTA_FREQUENCIA').length;
+  const pendenciaSemanal = items.filter((d) => d.classificacao === 'PENDENCIA_SEMANAL').length;
+  const comTelefone = items.filter((d) => Boolean(d.telefone_aluno || d.telefone_responsavel)).length;
+
+  const summary = {
+    total,
+    emDia,
+    faltasPendentes,
+    retencaoSala,
+    criticos,
+    atrasoCurricular,
+    alertaFrequencia,
+    pendenciaSemanal,
+    comTelefone,
+    faltasCriadasCount: faltasCriadas.length,
+    planilhasProcessadas: fileResults.map((f) => f.name),
+  };
+
+  // 4. Emitir eventos Socket.IO
+  io.emit('auditoria:imported', summary);
+  for (const falta of faltasCriadas) {
+    io.emit('falta:created', falta);
+  }
+
+  // 5. Registrar atividade
+  const fileNames = fileResults.map((f) => f.name).join(' + ');
+  const activity = await addActivity(
+    'AUDITORIA_IMPORT',
+    `Cruzamento de dados concluído: ${total} contratos processados a partir de ${fileResults.length} planilha(s) [${fileNames}]. ${comTelefone} com telefone e ${faltasCriadas.length} faltas sincronizadas.`,
+    { fileNames, summary },
+    req.user.id
+  );
+  io.emit('activity', activity);
+
+  res.json({
+    success: true,
+    message: fileResults.length > 1
+      ? `Cruzamento de ${fileResults.length} planilhas concluído com sucesso! ${total} contratos unificados (${comTelefone} com telefones sincronizados).`
+      : `Planilha importada com sucesso. ${total} contratos processados e ${faltasCriadas.length} faltas sincronizadas.`,
+    summary,
+  });
+}));
+
+app.get('/api/importacao/relatorio', authRequired, asyncHandler(async (req, res) => {
+  const data = await listAuditoria(req.query);
+  res.json(data);
 }));
 
 io.on('connection', (socket) => {

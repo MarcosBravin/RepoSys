@@ -68,11 +68,14 @@ function getCollections() {
     refreshTokens: db.collection('refresh_tokens'),
     counters: db.collection('counters'),
     appMeta: db.collection('app_meta'),
+    auditoriaAlunos: db.collection('auditoria_alunos'),
+    pacotesAula: db.collection('pacotes_aula'),
+    moveEduFaltas: db.collection('moveedu_faltas'),
   };
 }
 
 async function ensureIndexes() {
-  const { users, reposicoes, faltas, activityLogs, notes } = getCollections();
+  const { users, reposicoes, faltas, activityLogs, notes, auditoriaAlunos } = getCollections();
 
   await ensureIndex(users, { id: 1 }, { unique: true, partialFilterExpression: { id: { $type: 'number' } } });
   await ensureIndex(users, { email: 1 }, { unique: true, partialFilterExpression: { email: { $type: 'string' } } });
@@ -86,11 +89,19 @@ async function ensureIndexes() {
   await ensureIndex(faltas, { status: 1 });
   await ensureIndex(faltas, { dia: 1 });
   await ensureIndex(faltas, { precisa_reposicao: 1 });
+  await ensureIndex(faltas, { contrato: 1 });
   await ensureIndex(activityLogs, { created_at: -1 });
   await ensureIndex(notes, { id: 1 }, { unique: true, partialFilterExpression: { id: { $type: 'string' } } });
   await ensureIndex(notes, { updated_at: -1 });
   await ensureIndex(getCollections().refreshTokens, { token: 1 }, { unique: true });
   await ensureIndex(getCollections().refreshTokens, { user_id: 1 });
+  await ensureIndex(auditoriaAlunos, { contrato: 1 }, { unique: true });
+  await ensureIndex(auditoriaAlunos, { educador: 1 });
+  await ensureIndex(auditoriaAlunos, { classificacao: 1 });
+  await ensureIndex(auditoriaAlunos, { turno: 1 });
+  await ensureIndex(auditoriaAlunos, { updated_at: -1 });
+  await ensureIndex(getCollections().pacotesAula, { codigo_franquia: 1, ano: 1, mes: 1 }, { unique: true });
+  await ensureIndex(getCollections().moveEduFaltas, { codigo_franquia: 1 }, { unique: true });
 }
 
 async function ensureIndex(collection, key, options = {}) {
@@ -155,7 +166,7 @@ async function resetDatabaseIfRequested() {
   if (RESET_DB_ON_START === 'once' && alreadyReset === 'true') return;
 
   const db = getDb();
-  const collectionNames = ['users', 'reposicoes', 'faltas', 'activity_logs', 'notes', 'refresh_tokens', 'counters', 'app_meta'];
+  const collectionNames = ['users', 'reposicoes', 'faltas', 'activity_logs', 'notes', 'refresh_tokens', 'counters', 'app_meta', 'auditoria_alunos', 'pacotes_aula', 'moveedu_faltas'];
 
   for (const name of collectionNames) {
     try {
@@ -539,6 +550,52 @@ async function updateUser(id, updates) {
   return users.findOne({ id: Number(id) });
 }
 
+async function saveMoveEduFranchises(userId, franchises) {
+  const { users } = getCollections();
+  await users.updateOne(
+    { id: Number(userId) },
+    { $set: { moveedu_franchises: franchises, updated_at: new Date().toISOString() } }
+  );
+}
+
+async function savePacoteAulaSnapshot(snapshot) {
+  const { pacotesAula } = getCollections();
+  await pacotesAula.replaceOne(
+    { codigo_franquia: Number(snapshot.codigoFranquia), ano: Number(snapshot.ano), mes: Number(snapshot.mes) },
+    { ...snapshot, codigo_franquia: Number(snapshot.codigoFranquia), ano: Number(snapshot.ano), mes: Number(snapshot.mes) },
+    { upsert: true }
+  );
+}
+
+async function getPacoteAulaSnapshot(codigoFranquia, mes, ano) {
+  const { pacotesAula } = getCollections();
+  return pacotesAula.findOne({
+    codigo_franquia: Number(codigoFranquia),
+    mes: Number(mes),
+    ano: Number(ano),
+  });
+}
+
+async function saveMoveEduFaltasSnapshot(codigoFranquia, items, updatedAt = new Date().toISOString(), mes, ano) {
+  const { moveEduFaltas } = getCollections();
+  const franchiseId = Number(codigoFranquia);
+  const current = await moveEduFaltas.findOne({ codigo_franquia: franchiseId });
+  const refreshedItems = new Map();
+  const monthPrefix = Number.isInteger(Number(mes)) && Number.isInteger(Number(ano))
+    ? `${ano}-${String(mes).padStart(2, '0')}-`
+    : null;
+  const retainedItems = (Array.isArray(current?.items) ? current.items : [])
+    .filter((item) => !monthPrefix || !String(item.data || '').startsWith(monthPrefix));
+  for (const item of [...retainedItems, ...(Array.isArray(items) ? items : [])]) {
+    if (item?.id) refreshedItems.set(String(item.id), item);
+  }
+  await moveEduFaltas.replaceOne(
+    { codigo_franquia: franchiseId },
+    { codigo_franquia: franchiseId, items: [...refreshedItems.values()], updated_at: updatedAt },
+    { upsert: true }
+  );
+}
+
 async function resolveUserNames(userIds) {
   const ids = Array.from(new Set(userIds.filter((value) => value !== null && value !== undefined).map(Number)));
   if (ids.length === 0) return new Map();
@@ -733,7 +790,7 @@ async function deleteReposicao(id) {
   await reposicoes.deleteOne({ id: Number(id) });
 }
 
-async function listFaltas(filters = {}) {
+async function listFaltas(filters = {}, moveEduFranchiseIds = null) {
   const { faltas } = getCollections();
   const query = {};
 
@@ -750,9 +807,28 @@ async function listFaltas(filters = {}) {
   if (filters.precisaReposicao === true) {
     query.precisa_reposicao = true;
   }
+  const monthPrefix = Number.isInteger(Number(filters.mes)) && Number(filters.mes) >= 1 && Number(filters.mes) <= 12 &&
+    Number.isInteger(Number(filters.ano)) && Number(filters.ano) >= 2000 && Number(filters.ano) <= 2100
+    ? `${filters.ano}-${String(filters.mes).padStart(2, '0')}-`
+    : null;
+  if (monthPrefix) query.data = { $regex: `^${monthPrefix}` };
 
   const rows = await faltas.find(query).toArray();
-  return rows.sort((a, b) => {
+  const { moveEduFaltas } = getCollections();
+  const importQuery = Array.isArray(moveEduFranchiseIds)
+    ? { codigo_franquia: { $in: moveEduFranchiseIds.map(Number) } }
+    : {};
+  const importSnapshots = await moveEduFaltas.find(importQuery).toArray();
+  const searchRegex = filters.search ? new RegExp(escapeRegExp(filters.search), 'i') : null;
+  const imported = importSnapshots.flatMap((snapshot) => Array.isArray(snapshot.items) ? snapshot.items : []).filter((item) => {
+    if (monthPrefix && !String(item.data || '').startsWith(monthPrefix)) return false;
+    if (searchRegex && ![item.nome, item.motivo, item.obs].some((value) => searchRegex.test(String(value || '')))) return false;
+    if (filters.status && filters.status !== 'TODOS' && item.status !== filters.status) return false;
+    if (filters.dia && filters.dia !== 'TODOS' && item.dia !== filters.dia) return false;
+    if (filters.precisaReposicao === true && !item.precisa_reposicao) return false;
+    return true;
+  });
+  return [...rows, ...imported].sort((a, b) => {
     const dateCompare = String(b.data || '').localeCompare(String(a.data || ''));
     if (dateCompare !== 0) return dateCompare;
     return a.nome.localeCompare(b.nome, 'pt-BR', { sensitivity: 'base' });
@@ -779,6 +855,7 @@ async function createFalta(data) {
     status: data.status,
     precisa_reposicao: Boolean(data.precisaReposicao),
     reposicao_id: data.reposicaoId ?? null,
+    contrato: data.contrato ? String(data.contrato).trim() : null,
     created_by: Number(data.userId),
     updated_by: Number(data.userId),
     created_at: now,
@@ -805,7 +882,7 @@ async function deleteFalta(id) {
   await faltas.deleteOne({ id: Number(id) });
 }
 
-async function createReposicoesFromFaltas(faltaIds = [], userId) {
+async function createReposicoesFromFaltas(faltaIds = [], userId, reposicaoData = {}) {
   const normalizedIds = Array.from(new Set(faltaIds.map(Number).filter((value) => Number.isFinite(value))));
   if (normalizedIds.length === 0) return [];
 
@@ -818,14 +895,14 @@ async function createReposicoesFromFaltas(faltaIds = [], userId) {
       continue;
     }
 
-    const horarioParts = [falta.data, falta.hora].filter(Boolean).join(' ');
+    const horarioParts = String(reposicaoData.horario || '').trim() || [falta.data, falta.hora].filter(Boolean).join(' ');
     const reposicao = await createReposicao({
       nome: falta.nome,
-      obs: [falta.motivo, falta.obs, `Gerada a partir da falta #${falta.id}`].filter(Boolean).join(' | '),
+      obs: buildReposicaoObservationFromFalta(falta),
       horario: horarioParts,
-      status: 'PENDENTE',
-      categoria: 'FALTA',
-      dia: falta.dia || 'SEGUNDA',
+      status: String(reposicaoData.status || 'PENDENTE').trim() || 'PENDENTE',
+      categoria: String(reposicaoData.categoria || 'FALTA').trim() || 'FALTA',
+      dia: String(reposicaoData.dia || falta.dia || 'SEGUNDA').trim() || 'SEGUNDA',
       userId,
     });
 
@@ -900,6 +977,213 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function buildReposicaoObservationFromFalta(falta) {
+  const parts = [];
+
+  if (normalizeText(falta.motivo)) {
+    parts.push(`Motivo da falta: ${normalizeText(falta.motivo)}`);
+  }
+
+  if (normalizeText(falta.obs)) {
+    parts.push(`Observacao da falta: ${normalizeText(falta.obs)}`);
+  }
+
+  parts.push(`Gerada a partir da falta #${falta.id}`);
+
+  return parts.join('\n');
+}
+
+function mapDiaAgendamento(diasStr) {
+  if (!diasStr) return 'SEGUNDA';
+  const first = String(diasStr).split(/[,;/]/)[0].trim().toUpperCase();
+  if (first.includes('SEG')) return 'SEGUNDA';
+  if (first.includes('TER')) return 'TERÇA';
+  if (first.includes('QUA')) return 'QUARTA';
+  if (first.includes('QUI')) return 'QUINTA';
+  if (first.includes('SEX')) return 'SEXTA';
+  if (first.includes('SAB') || first.includes('SÁB')) return 'SÁBADO';
+  if (first.includes('DOM')) return 'DOMINGO';
+  return 'SEGUNDA';
+}
+
+function mapHoraAgendamento(horasStr) {
+  if (!horasStr) return '14:00';
+  const first = String(horasStr).split(/[,;/]/)[0].trim();
+  const match = first.match(/(\d{1,2}:\d{2})/);
+  if (match) return match[1];
+  return first;
+}
+
+async function saveAuditoriaBatch(itens = [], userId = null) {
+  if (!Array.isArray(itens) || itens.length === 0) {
+    return { upsertedCount: 0, modifiedCount: 0, total: 0 };
+  }
+
+  const { auditoriaAlunos } = getCollections();
+  const now = new Date().toISOString();
+
+  const operations = itens.map((item) => {
+    const contrato = String(item.contrato || '').trim();
+    const updateFields = {
+      aluno: normalizeText(item.aluno),
+      educador: normalizeText(item.educador),
+      status_contrato: normalizeText(item.status_contrato, 'Ativo'),
+      aluno_novo: normalizeText(item.aluno_novo, 'Não'),
+      percentual_pacote: Number(item.percentual_pacote || 0),
+      qtd_aula_realizada: Number(item.qtd_aula_realizada || 0),
+      qtd_aula_extra: Number(item.qtd_aula_extra || 0),
+      qtd_agendamento: Number(item.qtd_agendamento || 0),
+      formacao: normalizeText(item.formacao),
+      status_formacao: normalizeText(item.status_formacao),
+      cursos: normalizeText(item.cursos),
+      dias_agendamento: normalizeText(item.dias_agendamento),
+      horas_agendamento: normalizeText(item.horas_agendamento),
+      estimativa_conclusao: normalizeText(item.estimativa_conclusao),
+      aula_semanal_realizada: normalizeText(item.aula_semanal_realizada),
+      presencas: Number(item.presencas || 0),
+      faltas: Number(item.faltas || 0),
+      reposicoes: Number(item.reposicoes || 0),
+      percentual_presenca: Number(item.percentual_presenca || 0),
+      faltas_liquidas: Number(item.faltas_liquidas || 0),
+      delta_retencao: Number(item.delta_retencao || 0),
+      classificacao: normalizeText(item.classificacao, 'EM_DIA'),
+      risco_critico: Boolean(item.risco_critico),
+      alerta_frequencia: Boolean(item.alerta_frequencia),
+      atraso_curricular: Boolean(item.atraso_curricular),
+      retencao_sala: Boolean(item.retencao_sala),
+      pendencia_semanal: Boolean(item.pendencia_semanal),
+      em_dia: Boolean(item.em_dia),
+      updated_by: userId ? Number(userId) : null,
+      updated_at: now,
+    };
+
+    if (item.telefone_aluno) updateFields.telefone_aluno = normalizeText(item.telefone_aluno);
+    if (item.telefone_responsavel) updateFields.telefone_responsavel = normalizeText(item.telefone_responsavel);
+    if (item.turno) updateFields.turno = normalizeText(item.turno);
+
+    return {
+      updateOne: {
+        filter: { contrato },
+        update: {
+          $set: updateFields,
+          $setOnInsert: {
+            contrato,
+            created_by: userId ? Number(userId) : null,
+            created_at: now,
+          },
+        },
+        upsert: true,
+      },
+    };
+  });
+
+  const result = await auditoriaAlunos.bulkWrite(operations);
+  return {
+    upsertedCount: result.upsertedCount || 0,
+    modifiedCount: result.modifiedCount || 0,
+    matchedCount: result.matchedCount || 0,
+    total: itens.length,
+  };
+}
+
+async function listAuditoria(filters = {}) {
+  const { auditoriaAlunos } = getCollections();
+  const query = {};
+
+  if (filters.search) {
+    const regex = new RegExp(escapeRegExp(filters.search), 'i');
+    query.$or = [{ aluno: regex }, { contrato: regex }, { educador: regex }];
+  }
+  if (filters.educador && filters.educador !== 'TODOS') {
+    query.educador = filters.educador;
+  }
+  if (filters.classificacao && filters.classificacao !== 'TODOS') {
+    query.classificacao = filters.classificacao;
+  }
+  if (filters.turno && filters.turno !== 'TODOS') {
+    query.turno = filters.turno;
+  }
+
+  const total = await auditoriaAlunos.countDocuments(query);
+  const page = Math.max(0, Number(filters.page) || 0);
+  const limit = Math.min(500, Math.max(1, Number(filters.limit) || 50));
+  const skip = page * limit;
+
+  const items = await auditoriaAlunos
+    .find(query)
+    .sort({ updated_at: -1, aluno: 1 })
+    .skip(skip)
+    .limit(limit)
+    .toArray();
+
+  const allDocs = await auditoriaAlunos.find({}).toArray();
+  const summary = {
+    total: allDocs.length,
+    emDia: allDocs.filter((d) => d.classificacao === 'EM_DIA').length,
+    faltasPendentes: allDocs.filter((d) => (d.faltas_liquidas || 0) > 0).length,
+    retencaoSala: allDocs.filter((d) => (d.delta_retencao || 0) > 0).length,
+    criticos: allDocs.filter((d) => d.classificacao === 'CRITICO').length,
+    atrasoCurricular: allDocs.filter((d) => d.classificacao === 'ATRASO_CURRICULAR').length,
+    alertaFrequencia: allDocs.filter((d) => d.classificacao === 'ALERTA_FREQUENCIA').length,
+    pendenciaSemanal: allDocs.filter((d) => d.classificacao === 'PENDENCIA_SEMANAL').length,
+    ultimaAtualizacao: allDocs.length > 0 ? allDocs.reduce((latest, d) => (!latest || d.updated_at > latest ? d.updated_at : latest), null) : null,
+  };
+
+  const educadores = Array.from(new Set(allDocs.map((d) => d.educador).filter(Boolean))).sort();
+  const turnos = Array.from(new Set(allDocs.map((d) => d.turno).filter(Boolean))).sort();
+
+  return {
+    items,
+    total,
+    page,
+    limit,
+    summary,
+    educadores,
+    turnos,
+  };
+}
+
+async function syncFaltasFromAuditoria(userId) {
+  const { auditoriaAlunos, faltas } = getCollections();
+  const candidatos = await auditoriaAlunos.find({ faltas_liquidas: { $gt: 0 } }).toArray();
+  const criadas = [];
+
+  for (const aluno of candidatos) {
+    const contrato = String(aluno.contrato || '').trim();
+    const queryExistente = {
+      $or: [
+        { contrato: contrato, status: 'ABERTA' },
+        { nome: aluno.aluno, status: 'ABERTA', motivo: /importação/i },
+      ],
+    };
+
+    const existente = await faltas.findOne(queryExistente);
+    if (existente) {
+      continue;
+    }
+
+    const dia = mapDiaAgendamento(aluno.dias_agendamento);
+    const hora = mapHoraAgendamento(aluno.horas_agendamento);
+
+    const novaFalta = await createFalta({
+      nome: aluno.aluno,
+      motivo: 'Falta apurada via importação de relatório acadêmico',
+      obs: `Contrato: ${contrato} | Educador: ${aluno.educador} | Faltas líquidas: ${aluno.faltas_liquidas}`,
+      dia,
+      hora,
+      data: new Date().toISOString().split('T')[0],
+      status: 'ABERTA',
+      precisaReposicao: true,
+      contrato,
+      userId,
+    });
+
+    criadas.push(novaFalta);
+  }
+
+  return criadas;
+}
+
 module.exports = {
   addActivity,
   computeStats,
@@ -918,6 +1202,7 @@ module.exports = {
   getUserById,
   getNoteById,
   initializeDatabase,
+  listAuditoria,
   listFaltas,
   listNotes,
   listReposicoes,
@@ -926,8 +1211,14 @@ module.exports = {
   deleteRefreshToken,
   deleteRefreshTokensByUserId,
   getRefreshToken,
+  saveAuditoriaBatch,
   saveRefreshToken,
+  saveMoveEduFranchises,
+  saveMoveEduFaltasSnapshot,
+  savePacoteAulaSnapshot,
+  getPacoteAulaSnapshot,
   sanitizeUser,
+  syncFaltasFromAuditoria,
   updateFalta,
   updateNote,
   updateReposicao,

@@ -35,7 +35,7 @@ const EMPTY = {
   dia: 'SEGUNDA',
 };
 
-export default function NewReposicaoDialog({ open, onClose, onCreated }) {
+export default function NewReposicaoDialog({ open, onClose, onCreated, initialData = null }) {
   const [form, setForm] = useState(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -45,8 +45,24 @@ export default function NewReposicaoDialog({ open, onClose, onCreated }) {
       setForm(EMPTY);
       setError('');
       setSaving(false);
+      return;
     }
-  }, [open]);
+
+    if (initialData) {
+      setForm({
+        nome: initialData.nome || '',
+        obs: initialData.obs || '',
+        data: initialData.data || '',
+        hora: initialData.hora || '',
+        horarioDetalhe: initialData.horarioDetalhe || '',
+        status: initialData.status || 'PENDENTE',
+        categoria: initialData.categoria || 'FALTA',
+        dia: initialData.dia || 'SEGUNDA',
+      });
+    } else {
+      setForm(EMPTY);
+    }
+  }, [open, initialData]);
 
   const handleCreate = async () => {
     if (!form.nome.trim()) {

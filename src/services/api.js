@@ -93,6 +93,7 @@ client.interceptors.response.use(
 
 export const api = {
   login: (credentials) => client.post('/auth/login', credentials).then((r) => r.data),
+  loginMoveEdu: (credentials) => client.post('/auth/moveedu/login', credentials).then((r) => r.data),
   me: () => client.get('/auth/me').then((r) => r.data),
   logout: () => refreshClient.post('/auth/logout', { refreshToken: authStorage.getRefreshToken() }).then((r) => r.data),
   getAll: (params = {}) => client.get('/reposicoes', { params }).then((r) => r.data),
@@ -102,12 +103,15 @@ export const api = {
   remove: (id) => client.delete(`/reposicoes/${id}`).then((r) => r.data),
   getStats: () => client.get('/stats').then((r) => r.data),
   getActivity: () => client.get('/activity').then((r) => r.data),
+  getPacotesAulaFranquias: () => client.get('/pacotes-aula/franquias').then((r) => r.data),
+  getPacotesAula: (params) => client.get('/pacotes-aula', { params }).then((r) => r.data),
+  atualizarPacotesAula: (params) => client.post('/pacotes-aula/atualizar', params).then((r) => r.data),
   getFaltas: (params = {}) => client.get('/faltas', { params }).then((r) => r.data),
   getFalta: (id) => client.get(`/faltas/${id}`).then((r) => r.data),
   createFalta: (data) => client.post('/faltas', data).then((r) => r.data),
   updateFalta: (id, data) => client.put(`/faltas/${id}`, data).then((r) => r.data),
   removeFalta: (id) => client.delete(`/faltas/${id}`).then((r) => r.data),
-  createReposicoesFromFaltas: (faltaIds) => client.post('/faltas/create-reposicoes', { faltaIds }).then((r) => r.data),
+  createReposicoesFromFaltas: (faltaIds, reposicao = {}) => client.post('/faltas/create-reposicoes', { faltaIds, reposicao }).then((r) => r.data),
   getUsers: () => client.get('/users').then((r) => r.data),
   createUser: (data) => client.post('/users', data).then((r) => r.data),
   updateUser: (id, data) => client.put(`/users/${id}`, data).then((r) => r.data),
@@ -115,6 +119,24 @@ export const api = {
   createNote: (data) => client.post('/notes', data).then((r) => r.data),
   updateNote: (id, data) => client.put(`/notes/${id}`, data).then((r) => r.data),
   removeNote: (id) => client.delete(`/notes/${id}`).then((r) => r.data),
+  uploadPlanilhaAuditoria: (formData) =>
+    client.post('/importacao/planilha', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then((r) => r.data),
+  getRelatorioAuditoria: (params = {}) =>
+    client.get('/importacao/relatorio', { params }).then((r) => r.data),
+};
+
+export const uploadPlanilhaAuditoria = (formData) => api.uploadPlanilhaAuditoria(formData);
+export const getRelatorioAuditoria = (params) => api.getRelatorioAuditoria(params);
+
+export const AUDITORIA_CLASSIFICACAO_CONFIG = {
+  CRITICO: { label: 'Crítico / Abandono', color: '#EF4444', bg: 'rgba(239, 68, 68, 0.14)' },
+  ALERTA_FREQUENCIA: { label: 'Alerta Frequência', color: '#F97316', bg: 'rgba(249, 115, 22, 0.14)' },
+  ATRASO_CURRICULAR: { label: 'Atraso Curricular', color: '#F59E0B', bg: 'rgba(245, 158, 11, 0.14)' },
+  RETENCAO_SALA: { label: 'Retenção em Sala', color: '#A855F7', bg: 'rgba(168, 85, 247, 0.14)' },
+  PENDENCIA_SEMANAL: { label: 'Pendência Semanal', color: '#38BDF8', bg: 'rgba(56, 189, 248, 0.14)' },
+  EM_DIA: { label: '100% Em Dia', color: '#10B981', bg: 'rgba(16, 185, 129, 0.14)' },
 };
 
 export function getErrorMessage(error, fallback = 'Ocorreu um erro inesperado.') {
@@ -147,7 +169,7 @@ export const STATUS_CONFIG = {
 
 export const CATEGORIA_CONFIG = {
   FALTA: { color: '#F97316' },
-  'COMPLEMENTAÇÃO': { color: '#60A5FA' },
+  COMPLEMENTAÇÃO: { color: '#60A5FA' },
   'TEM DOCUMENTO': { color: '#34D399' },
   AGUARDANDO: { color: '#F59E0B' },
   'AGUARDANDO DOC': { color: '#FB923C' },
@@ -183,6 +205,14 @@ export function inferDiaFromDateValue(dateValue) {
   return DIAS_POR_INDICE[parsed.getDay()] || '';
 }
 
+function sanitizeScheduleText(value = '') {
+  return String(value || '')
+    .replace(/\s*[•·|]+\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s,.-]+|[\s,.-]+$/g, '')
+    .trim();
+}
+
 export function extractScheduleFields(horario = '') {
   const raw = String(horario || '').trim();
   if (!raw) return { date: '', time: '', details: '' };
@@ -213,17 +243,32 @@ export function extractScheduleFields(horario = '') {
     details = details.replace(timeMatch[0], '').trim();
   }
 
-  details = details.replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim();
-
-  return { date, time, details };
+  return { date, time, details: sanitizeScheduleText(details) };
 }
 
 export function buildHorarioLabel({ date = '', time = '', details = '' }) {
   const parts = [];
+  const normalizedDetails = sanitizeScheduleText(details);
+
   if (date) parts.push(formatDateLabel(date));
-  if (time) parts.push(time);
-  if (details) parts.push(details.trim());
-  return parts.join(' • ').trim();
+  if (time) parts.push(String(time).trim());
+  if (normalizedDetails) parts.push(normalizedDetails);
+
+  return parts.filter(Boolean).join(' • ').trim();
+}
+
+export function formatHorarioDisplay(horario = '') {
+  const extracted = extractScheduleFields(horario);
+  const rebuilt = buildHorarioLabel(extracted);
+  return rebuilt || sanitizeScheduleText(horario);
+}
+
+export function formatObservationDisplay(obs = '') {
+  return String(obs || '')
+    .replace(/\s*\|\s*/g, '\n')
+    .replace(/Gerada a partir da falta #(\d+)/g, 'Origem: falta #$1')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 export function resolveDia(dia, horario = '') {

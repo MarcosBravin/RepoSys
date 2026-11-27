@@ -1,4 +1,4 @@
-const CACHE_NAME = 'reposys-shell-v1';
+const CACHE_NAME = 'reposys-shell-v2';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',

@@ -21,6 +21,8 @@ O repositório está dividido em duas aplicações:
 - Anotações pessoais e gerais, com cores e itens fixados.
 - Atualizações em tempo real para atividade, reposições e anotações.
 - PWA com `manifest.webmanifest` e `service-worker.js`.
+- Login direto no MoveEdu e painel de pacotes de aula com cópia local no MongoDB.
+- Atualização manual dos pacotes por franquia e período; as consultas da tela usam o snapshot local.
 
 ## Stack Técnica
 
@@ -85,6 +87,13 @@ Variáveis principais:
 - `RESET_DB_ON_START`
 - `IMPORT_LEGACY_SQLITE`
 - `IMPORT_LEGACY_JSON`
+- `MOVEEDU_BASE_URL` (opcional; a tela de login também permite Produção, Homologação ou Beta)
+
+### Pacotes de aula via MoveEdu
+
+Na tela de login, escolha **MoveEdu** e entre com seu código e senha. O usuário `G100853` recebe perfil `admin`; outros logins MoveEdu recebem perfil `viewer`. A senha é enviada somente ao backend para autenticação e não é armazenada.
+
+Na opção **Pacotes de Aula**, selecione a franquia e o mês e use **Atualizar dados** para buscar os dados no MoveEdu. A resposta é guardada na coleção MongoDB `pacotes_aula`; as próximas consultas leem essa cópia local. Se uma atualização falhar, o snapshot anterior permanece. A sessão de acesso à API MoveEdu fica apenas na memória do backend, então é necessário entrar novamente depois que o servidor for reiniciado.
 
 ## Instalação
 

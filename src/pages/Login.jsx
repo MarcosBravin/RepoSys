@@ -1,7 +1,7 @@
 ﻿import React, { useState } from 'react';
 import {
   Alert, Box, Button, Card, CardContent, Stack,
-  TextField, Typography
+  TextField, Typography, Tabs, Tab, FormControl, InputLabel, Select, MenuItem
 } from '@mui/material';
 import { useTheme } from '@mui/material/styles';
 import { getColors } from '../theme/theme';
@@ -11,10 +11,12 @@ export default function Login({ onSubmit, loading, error }) {
   const COLORS = getColors(theme.palette.mode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [provider, setProvider] = useState('moveedu');
+  const [ambiente, setAmbiente] = useState('Producao');
 
   const handleSubmit = (event) => {
     event.preventDefault();
-    onSubmit({ email, password });
+    onSubmit({ email, username: email, password, provider, ambiente });
   };
 
   return (
@@ -66,14 +68,19 @@ export default function Login({ onSubmit, loading, error }) {
         </Box>
 
         <CardContent sx={{ p: 3 }}>
+          <Tabs value={provider} onChange={(_event, value) => setProvider(value)} variant="fullWidth" sx={{ mb: 2 }}>
+            <Tab value="moveedu" label="MoveEdu" />
+            <Tab value="local" label="RepoSys" />
+          </Tabs>
           <Box component="form" onSubmit={handleSubmit}>
             <Stack spacing={2}>
               {error && <Alert severity="error">{error}</Alert>}
               <TextField
-                label="Email"
-                type="email"
+                label={provider === 'moveedu' ? 'Usuário MoveEdu' : 'Email'}
+                type="text"
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
+                placeholder={provider === 'moveedu' ? 'Ex.: G100853' : 'nome@empresa.com'}
                 size="small"
                 fullWidth
               />
@@ -85,6 +92,21 @@ export default function Login({ onSubmit, loading, error }) {
                 size="small"
                 fullWidth
               />
+              {provider === 'moveedu' && (
+                <FormControl size="small" fullWidth>
+                  <InputLabel id="moveedu-environment-label">Ambiente</InputLabel>
+                  <Select
+                    labelId="moveedu-environment-label"
+                    value={ambiente}
+                    label="Ambiente"
+                    onChange={(event) => setAmbiente(event.target.value)}
+                  >
+                    <MenuItem value="Producao">Produção</MenuItem>
+                    <MenuItem value="Homologacao">Homologação</MenuItem>
+                    <MenuItem value="Beta">Beta</MenuItem>
+                  </Select>
+                </FormControl>
+              )}
               <Button type="submit" variant="contained" disabled={loading} size="large">
                 {loading ? 'Entrando...' : 'Entrar'}
               </Button>

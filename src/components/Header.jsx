@@ -30,7 +30,7 @@ import MenuIcon from '@mui/icons-material/Menu';
 import KeyboardDoubleArrowLeftIcon from '@mui/icons-material/KeyboardDoubleArrowLeft';
 import KeyboardDoubleArrowRightIcon from '@mui/icons-material/KeyboardDoubleArrowRight';
 import { useTheme } from '@mui/material/styles';
-import { ROLE_LABELS, normalizeDiaLabel } from '../services/api';
+import { formatHorarioDisplay, ROLE_LABELS, normalizeDiaLabel } from '../services/api';
 import { getColors } from '../theme/theme';
 
 export default function Header({

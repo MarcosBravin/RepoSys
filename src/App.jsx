@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Box, Toolbar, Snackbar, Alert, LinearProgress, useMediaQuery } from '@mui/material';
 import { ThemeProvider, CssBaseline } from '@mui/material';
 import { io } from 'socket.io-client';
@@ -12,6 +12,8 @@ import Faltas from './pages/Faltas';
 import Login from './pages/Login';
 import Users from './pages/Users';
 import Notes from './pages/Notes';
+import Auditoria from './pages/Auditoria';
+import PacotesAula from './pages/PacotesAula';
 import {
   api,
   BACKEND_URL,
@@ -141,7 +143,7 @@ export default function App() {
 
     const token = authStorage.getToken();
     const socket = io(BACKEND_URL || window.location.origin, {
-      transports: ['websocket', 'polling'],
+      transports: ['polling', 'websocket'],
       auth: { token },
     });
 
@@ -201,6 +203,10 @@ export default function App() {
       setNotesRealtimeEvent({ type: 'deleted', data, at: Date.now() });
     });
 
+    socket.on('auditoria:imported', (summary) => {
+      refreshStats();
+    });
+
     socket.on('connect_error', (error) => {
       console.error('Falha na conexão em tempo real', error.message);
       setConnected(false);
@@ -213,7 +219,9 @@ export default function App() {
     setLoggingIn(true);
     setLoginError('');
     try {
-      const response = await api.login(credentials);
+      const response = credentials.provider === 'moveedu'
+        ? await api.loginMoveEdu({ username: credentials.username, password: credentials.password, ambiente: credentials.ambiente })
+        : await api.login(credentials);
       authStorage.setToken(response.token);
       authStorage.setRefreshToken(response.refreshToken);
       setUser(response.user);
@@ -360,6 +368,15 @@ export default function App() {
                 permissions={permissions}
               />
             )}
+            {page === 'auditoria' && (
+              <Auditoria
+                searchValue={search}
+                permissions={permissions}
+                onNavigate={handleNavigate}
+                showToast={showToast}
+              />
+            )}
+            {page === 'pacotes-aula' && <PacotesAula user={user} showToast={showToast} />}
             {page === 'notes' && (
               <Notes searchValue={search} user={user} realtimeEvent={notesRealtimeEvent} />
             )}

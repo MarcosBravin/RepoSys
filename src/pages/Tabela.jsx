@@ -31,7 +31,7 @@ import VisibilityIcon from '@mui/icons-material/Visibility';
 import AddIcon from '@mui/icons-material/Add';
 import FilterListIcon from '@mui/icons-material/FilterList';
 import DeleteSweepIcon from '@mui/icons-material/DeleteSweep';
-import { api, CATEGORIA_CONFIG, DIAS, STATUS_CONFIG, getErrorMessage, normalizeDiaLabel } from '../services/api';
+import { api, CATEGORIA_CONFIG, DIAS, STATUS_CONFIG, formatHorarioDisplay, getErrorMessage, normalizeDiaLabel } from '../services/api';
 import { getColors } from '../theme/theme';
 import StatusChip from '../components/StatusChip';
 import DetailDrawer from '../components/DetailDrawer';
@@ -309,7 +309,7 @@ export default function Tabela({ searchValue, realtimeUpdates, permissions }) {
                     </TableCell>
                     <TableCell>
                       <Typography variant="caption" color="text.secondary" sx={{ fontFamily: '"IBM Plex Mono", monospace' }}>
-                        {row.horario || '—'}
+                        {formatHorarioDisplay(row.horario) || '—'}
                       </Typography>
                     </TableCell>
                     <TableCell>

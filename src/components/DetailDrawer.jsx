@@ -36,8 +36,10 @@ import {
   getErrorMessage,
   normalizeDiaLabel,
   extractScheduleFields,
+  formatObservationDisplay,
   buildHorarioLabel,
   inferDiaFromDateValue,
+  formatHorarioDisplay,
   resolveDia,
 } from '../services/api';
 import StatusChip from './StatusChip';
@@ -116,6 +118,7 @@ export default function DetailDrawer({ item, onClose, onSave, onDelete, permissi
 
   const catCfg = CATEGORIA_CONFIG[item.categoria] || CATEGORIA_CONFIG.GERAL;
   const resolvedDiaLabel = normalizeDiaLabel(item.dia, item.horario);
+  const horarioLabel = formatHorarioDisplay(item.horario);
   const drawerHeaderBackground = isLight
     ? 'linear-gradient(135deg, #D7E7FA 0%, #EDF5FF 55%, #FFFFFF 100%)'
     : `linear-gradient(135deg, ${COLORS.primaryDark}, ${COLORS.surfaceAlt})`;
@@ -218,7 +221,7 @@ export default function DetailDrawer({ item, onClose, onSave, onDelete, permissi
                   },
                 }}>
                 <InfoCard icon={<CalendarTodayIcon />} label="Dia" value={resolvedDiaLabel} colors={COLORS} compact />
-                <InfoCard icon={<AccessTimeIcon />} label="Horário" value={item.horario || 'Não informado'} colors={COLORS} />
+                <InfoCard icon={<AccessTimeIcon />} label="Horário" value={horarioLabel || 'Não informado'} colors={COLORS} />
                 <InfoCard icon={<CategoryIcon />} label="Categoria" value={item.categoria} colors={COLORS} compact />
                 <InfoCard icon={<PersonIcon />} label="Aluno" value={item.nome} colors={COLORS} compact />
               </Box>
@@ -235,7 +238,7 @@ export default function DetailDrawer({ item, onClose, onSave, onDelete, permissi
                   Observação
                 </Typography>
                 <Typography variant="body1" color="text.primary" sx={{ mt: 0.75, whiteSpace: 'pre-wrap', lineHeight: 1.8, maxWidth: 720 }}>
-                  {item.obs || 'Sem observações registradas.'}
+                  {formatObservationDisplay(item.obs) || 'Sem observações registradas.'}
                 </Typography>
               </Box>
             </Stack>

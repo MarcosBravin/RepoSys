@@ -23,6 +23,8 @@ import ManageAccountsIcon from '@mui/icons-material/ManageAccounts';
 import StickyNote2OutlinedIcon from '@mui/icons-material/StickyNote2Outlined';
 import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
+import AnalyticsIcon from '@mui/icons-material/Analytics';
+import AutoStoriesIcon from '@mui/icons-material/AutoStories';
 import { useTheme } from '@mui/material/styles';
 import { ROLE_LABELS, canManageUsers } from '../services/api';
 import { getColors } from '../theme/theme';
@@ -49,6 +51,8 @@ export default function Sidebar({
     { id: 'tabela', label: 'Reposições', icon: <TableChartIcon /> },
     { id: 'agenda', label: 'Agenda Semanal', icon: <CalendarMonthIcon /> },
     { id: 'faltas', label: 'Lancamento de Faltas', icon: <EventBusyIcon /> },
+    { id: 'auditoria', label: 'Auditoria Acadêmica', icon: <AnalyticsIcon /> },
+    { id: 'pacotes-aula', label: 'Pacotes de Aula', icon: <AutoStoriesIcon /> },
     { id: 'notes', label: 'Anotações', icon: <StickyNote2OutlinedIcon /> },
   ];
 
