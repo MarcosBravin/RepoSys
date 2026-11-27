@@ -70,6 +70,7 @@ function getCollections() {
     appMeta: db.collection('app_meta'),
     auditoriaAlunos: db.collection('auditoria_alunos'),
     pacotesAula: db.collection('pacotes_aula'),
+    pacotesBaseMensal: db.collection('pacotes_base_mensal'),
     moveEduFaltas: db.collection('moveedu_faltas'),
   };
 }
@@ -101,6 +102,7 @@ async function ensureIndexes() {
   await ensureIndex(auditoriaAlunos, { turno: 1 });
   await ensureIndex(auditoriaAlunos, { updated_at: -1 });
   await ensureIndex(getCollections().pacotesAula, { codigo_franquia: 1, ano: 1, mes: 1 }, { unique: true });
+  await ensureIndex(getCollections().pacotesBaseMensal, { codigo_franquia: 1, ano: 1, mes: 1 }, { unique: true });
   await ensureIndex(getCollections().moveEduFaltas, { codigo_franquia: 1 }, { unique: true });
 }
 
@@ -166,7 +168,7 @@ async function resetDatabaseIfRequested() {
   if (RESET_DB_ON_START === 'once' && alreadyReset === 'true') return;
 
   const db = getDb();
-  const collectionNames = ['users', 'reposicoes', 'faltas', 'activity_logs', 'notes', 'refresh_tokens', 'counters', 'app_meta', 'auditoria_alunos', 'pacotes_aula', 'moveedu_faltas'];
+  const collectionNames = ['users', 'reposicoes', 'faltas', 'activity_logs', 'notes', 'refresh_tokens', 'counters', 'app_meta', 'auditoria_alunos', 'pacotes_aula', 'pacotes_base_mensal', 'moveedu_faltas'];
 
   for (const name of collectionNames) {
     try {
@@ -574,6 +576,91 @@ async function getPacoteAulaSnapshot(codigoFranquia, mes, ano) {
     mes: Number(mes),
     ano: Number(ano),
   });
+}
+
+async function savePacoteBaseMensal(baseDoc) {
+  const { pacotesBaseMensal } = getCollections();
+  const payload = {
+    ...baseDoc,
+    codigo_franquia: Number(baseDoc.codigoFranquia ?? baseDoc.codigo_franquia),
+    mes: Number(baseDoc.mes),
+    ano: Number(baseDoc.ano),
+    updated_at: new Date().toISOString(),
+  };
+  delete payload._id;
+  await pacotesBaseMensal.replaceOne(
+    { codigo_franquia: payload.codigo_franquia, ano: payload.ano, mes: payload.mes },
+    payload,
+    { upsert: true }
+  );
+  return pacotesBaseMensal.findOne({
+    codigo_franquia: payload.codigo_franquia,
+    ano: payload.ano,
+    mes: payload.mes,
+  });
+}
+
+async function getPacoteBaseMensal(codigoFranquia, mes, ano) {
+  const { pacotesBaseMensal } = getCollections();
+  return pacotesBaseMensal.findOne({
+    codigo_franquia: Number(codigoFranquia),
+    mes: Number(mes),
+    ano: Number(ano),
+  });
+}
+
+async function deletePacoteBaseMensal(codigoFranquia, mes, ano) {
+  const { pacotesBaseMensal } = getCollections();
+  await pacotesBaseMensal.deleteOne({
+    codigo_franquia: Number(codigoFranquia),
+    mes: Number(mes),
+    ano: Number(ano),
+  });
+}
+
+async function listKnownPacoteFranchises(userFranchises = []) {
+  const { pacotesAula, pacotesBaseMensal } = getCollections();
+  const map = new Map();
+
+  for (const item of Array.isArray(userFranchises) ? userFranchises : []) {
+    const id = Number(item?.codigoFranquia);
+    if (id > 0) {
+      map.set(id, {
+        codigoFranquia: id,
+        codigoEmpresa: Number(item.codigoEmpresa || 1),
+        nomeFranquia: normalizeText(item.nomeFranquia, `Franquia #${id}`),
+      });
+    }
+  }
+
+  const [snapshots, bases] = await Promise.all([
+    pacotesAula.find({}, { projection: { codigo_franquia: 1, codigoFranquia: 1, nomeFranquia: 1 } }).toArray(),
+    pacotesBaseMensal.find({}, { projection: { codigo_franquia: 1, nome_franquia: 1, nomeFranquia: 1 } }).toArray(),
+  ]);
+
+  for (const doc of snapshots) {
+    const id = Number(doc.codigoFranquia || doc.codigo_franquia || 0);
+    if (id > 0 && !map.has(id)) {
+      map.set(id, {
+        codigoFranquia: id,
+        codigoEmpresa: 1,
+        nomeFranquia: normalizeText(doc.nomeFranquia, `Franquia #${id}`),
+      });
+    }
+  }
+
+  for (const doc of bases) {
+    const id = Number(doc.codigo_franquia || 0);
+    if (id > 0 && !map.has(id)) {
+      map.set(id, {
+        codigoFranquia: id,
+        codigoEmpresa: 1,
+        nomeFranquia: normalizeText(doc.nomeFranquia || doc.nome_franquia, `Franquia #${id}`),
+      });
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.nomeFranquia.localeCompare(b.nomeFranquia, 'pt-BR'));
 }
 
 async function saveMoveEduFaltasSnapshot(codigoFranquia, items, updatedAt = new Date().toISOString(), mes, ano) {
@@ -1217,6 +1304,10 @@ module.exports = {
   saveMoveEduFaltasSnapshot,
   savePacoteAulaSnapshot,
   getPacoteAulaSnapshot,
+  savePacoteBaseMensal,
+  getPacoteBaseMensal,
+  deletePacoteBaseMensal,
+  listKnownPacoteFranchises,
   sanitizeUser,
   syncFaltasFromAuditoria,
   updateFalta,

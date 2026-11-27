@@ -25,12 +25,16 @@ const {
   getFaltaById,
   getRefreshToken,
   getPacoteAulaSnapshot,
+  getPacoteBaseMensal,
   getRecentActivity,
   getReposicaoById,
+  listKnownPacoteFranchises,
   saveRefreshToken,
   saveMoveEduFranchises,
   saveMoveEduFaltasSnapshot,
   savePacoteAulaSnapshot,
+  savePacoteBaseMensal,
+  deletePacoteBaseMensal,
   getUserByEmail,
   getUserById,
   getNoteById,
@@ -49,7 +53,17 @@ const {
   updateReposicao,
   updateUser,
 } = require('./db');
-const { loginMoveEdu, syncPackageSnapshot } = require('./moveedu');
+const {
+  loginMoveEdu,
+  syncPackageSnapshot,
+  availableLessons,
+  reconcileAndSummarizePacotes,
+  buildBaseDocFromItems,
+  buildSnapshotFromBaseOnly,
+  detectarTipoPlanilhaPacotes,
+  parsePlanilhaBaseComercial,
+  parsePlanilhaGestaoPacotes,
+} = require('./moveedu');
 
 const multer = require('multer');
 const XLSX = require('xlsx');
@@ -322,8 +336,71 @@ app.get('/api/auth/me', authRequired, (req, res) => {
 
 app.get('/api/pacotes-aula/franquias', authRequired, asyncHandler(async (req, res) => {
   const user = await getUserById(req.user.id);
-  res.json(Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises : []);
+  const userFranchises = Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises : [];
+  if (req.user.role === 'admin' || req.user.role === 'manager') {
+    const known = await listKnownPacoteFranchises(userFranchises);
+    if (known.length > 0) return res.json(known);
+    return res.json([{ codigoFranquia: 1, codigoEmpresa: 1, nomeFranquia: 'Unidade Principal' }]);
+  }
+  res.json(userFranchises);
 }));
+
+function serializeBaseMensalMeta(baseMensal) {
+  if (!baseMensal) return null;
+  return {
+    codigoFranquia: Number(baseMensal.codigo_franquia),
+    nomeFranquia: baseMensal.nomeFranquia || baseMensal.nome_franquia || '',
+    mes: Number(baseMensal.mes),
+    ano: Number(baseMensal.ano),
+    travada: baseMensal.travada !== false,
+    origem: baseMensal.origem || 'DINAMICA',
+    arquivoOrigem: baseMensal.arquivo_origem || null,
+    qtdManualOverride: baseMensal.qtd_manual_override ? Number(baseMensal.qtd_manual_override) : null,
+    totalBase: Number(baseMensal.qtd_manual_override || baseMensal.total_base || (baseMensal.contratos?.length ?? 0)),
+    totalContratosLista: Array.isArray(baseMensal.contratos) ? baseMensal.contratos.length : 0,
+    totalAtivosInicio: Number(baseMensal.total_ativos_inicio || 0),
+    totalInativosInicio: Number(baseMensal.total_inativos_inicio || 0),
+    fechadaEm: baseMensal.fechada_em || baseMensal.updated_at || null,
+  };
+}
+
+function hydratePacoteSnapshot(snapshot, baseMensal, mes, ano) {
+  if (!snapshot && !baseMensal) return null;
+  if (!snapshot && baseMensal) {
+    const fromBase = buildSnapshotFromBaseOnly(baseMensal);
+    return {
+      ...fromBase,
+      baseMensal: serializeBaseMensalMeta(baseMensal),
+    };
+  }
+
+  const availability = availableLessons(mes, ano, new Date());
+  const reconciled = reconcileAndSummarizePacotes(snapshot.pacotesCompilado || [], {
+    baseMensal,
+    month: mes,
+    year: ano,
+    availableCount: snapshot.qtdAulaDisponivelPadrao ?? availability.lessons,
+    weekNumber: snapshot.numeroSemanaConsiderada ?? availability.week,
+  });
+
+  return {
+    ...snapshot,
+    pacotesCompilado: reconciled.pacotesCompilado,
+    resumo: reconciled.resumo,
+    porEducador: reconciled.porEducador,
+    educadoresDisponiveis: reconciled.educadoresDisponiveis,
+    baseMensal: serializeBaseMensalMeta(baseMensal),
+  };
+}
+
+async function assertPacoteFranchiseAccess(req, codigoFranquia) {
+  if (req.user.role === 'admin' || req.user.role === 'manager') return true;
+  const user = await getUserById(req.user.id);
+  const allowed = Array.isArray(user?.moveedu_franchises)
+    ? user.moveedu_franchises.map((item) => Number(item.codigoFranquia))
+    : [];
+  return allowed.includes(Number(codigoFranquia));
+}
 
 app.get('/api/pacotes-aula', authRequired, asyncHandler(async (req, res) => {
   const codigoFranquia = Number(req.query.codigoFranquia);
@@ -332,17 +409,19 @@ app.get('/api/pacotes-aula', authRequired, asyncHandler(async (req, res) => {
   if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
     return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
   }
-  const user = await getUserById(req.user.id);
-  const allowed = Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises.map((item) => Number(item.codigoFranquia)) : [];
-  if (allowed.length ? !allowed.includes(codigoFranquia) : req.user.role !== 'admin') {
+  if (!(await assertPacoteFranchiseAccess(req, codigoFranquia))) {
     return res.status(403).json({ error: 'Sem acesso a esta franquia.' });
   }
-  const snapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
-  if (!snapshot) return res.json(null);
-  res.json(snapshot);
+
+  const [snapshot, baseMensal] = await Promise.all([
+    getPacoteAulaSnapshot(codigoFranquia, mes, ano),
+    getPacoteBaseMensal(codigoFranquia, mes, ano),
+  ]);
+
+  res.json(hydratePacoteSnapshot(snapshot, baseMensal, mes, ano));
 }));
 
-app.post('/api/pacotes-aula/atualizar', authRequired, requireRoles('admin'), asyncHandler(async (req, res) => {
+app.post('/api/pacotes-aula/atualizar', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
   const codigoFranquia = Number(req.body.codigoFranquia);
   const mes = Number(req.body.mes);
   const ano = Number(req.body.ano);
@@ -350,20 +429,415 @@ app.post('/api/pacotes-aula/atualizar', authRequired, requireRoles('admin'), asy
     return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
   }
   const session = moveEduSessions.get(Number(req.user.id));
-  if (!session) return res.status(409).json({ error: 'A sessão MoveEdu expirou. Entre novamente com seu usuário MoveEdu para atualizar.' });
+  if (!session) return res.status(409).json({ error: 'A sessão MoveEdu expirou. Entre novamente com seu usuário MoveEdu para atualizar ou importe a planilha.' });
 
-  const synchronized = await syncPackageSnapshot(session, codigoFranquia, mes, ano);
+  const [existingSnapshot, initialBase] = await Promise.all([
+    getPacoteAulaSnapshot(codigoFranquia, mes, ano),
+    getPacoteBaseMensal(codigoFranquia, mes, ano),
+  ]);
+  let baseMensal = initialBase;
+
+  const synchronized = await syncPackageSnapshot(session, codigoFranquia, mes, ano, {
+    baseMensal,
+    onProgress: (progress) => {
+      io.emit('pacotes:sync-progress', {
+        codigoFranquia,
+        mes,
+        ano,
+        ...progress,
+      });
+    },
+  });
+
+  if (synchronized.baseGeradaAutomaticamente) {
+    baseMensal = await savePacoteBaseMensal({
+      ...synchronized.baseGeradaAutomaticamente,
+      fechada_por: req.user.id,
+    });
+  }
+
   const moveEduFaltas = synchronized.faltasMoveEdu || [];
-  const snapshot = { ...synchronized };
+  let snapshot = { ...synchronized };
   delete snapshot.faltasMoveEdu;
+  delete snapshot.baseGeradaAutomaticamente;
+
+  // Se o mês já possui Aulas Concluídas oficiais importadas do Gestão de Pacotes,
+  // preserva a contagem oficial de aulas concluídas e usa a API MoveEdu apenas para complementar status, telefones e faltas!
+  if (existingSnapshot?.fonteAulas === 'GESTAO_PACOTES' && req.body.forcarSobrescreverAulas !== true) {
+    const prevByContrato = new Map(
+      (existingSnapshot.pacotesCompilado || []).map((row) => [Number(row.contrato), row])
+    );
+    const mergedRaw = (snapshot.pacotesCompilado || []).map((row) => {
+      const prev = prevByContrato.get(Number(row.contrato));
+      if (!prev) return row;
+      return {
+        ...row,
+        qtdAulaRealizada: prev.qtdAulaRealizada,
+        qtdAulaRealizadaTotal: prev.qtdAulaRealizadaTotal ?? prev.qtdAulaRealizada,
+        qtdAulaExtra: prev.qtdAulaExtra,
+        percentualPacote: prev.percentualPacote,
+        estimativaConclusaoAulas: prev.estimativaConclusaoAulas,
+        aulaSemanalRealizada: prev.aulaSemanalRealizada,
+      };
+    });
+    const reconciled = reconcileAndSummarizePacotes(mergedRaw, {
+      baseMensal,
+      month: mes,
+      year: ano,
+      availableCount: snapshot.qtdAulaDisponivelPadrao,
+      weekNumber: snapshot.numeroSemanaConsiderada,
+    });
+    snapshot = {
+      ...snapshot,
+      pacotesCompilado: reconciled.pacotesCompilado,
+      resumo: reconciled.resumo,
+      porEducador: reconciled.porEducador,
+      educadoresDisponiveis: reconciled.educadoresDisponiveis,
+      fonte: 'Gestão de Pacotes + Complemento MoveEdu',
+      fonteAulas: 'GESTAO_PACOTES',
+    };
+  }
+
   await saveMoveEduFaltasSnapshot(codigoFranquia, moveEduFaltas, snapshot.ultimaSincronizacaoEm, mes, ano);
   await savePacoteAulaSnapshot(snapshot);
   io.emit('falta:updated', { origem: 'MOVEEDU', codigoFranquia, total: moveEduFaltas.length });
+  io.emit('pacotes:updated', { codigoFranquia, mes, ano, totalBaseFixa: snapshot.resumo?.totalBaseFixa });
+
   const activity = await addActivity('MOVEEDU_SYNC', `Pacotes de aula atualizados para a franquia ${codigoFranquia}`, {
-    codigoFranquia, mes, ano, totalFormacoes: snapshot.resumo.totalFormacoes,
+    codigoFranquia,
+    mes,
+    ano,
+    totalBaseFixa: snapshot.resumo?.totalBaseFixa,
+    percentualPacoteBase: snapshot.resumo?.percentualPacoteBase,
   }, req.user.id);
   io.emit('activity', activity);
-  res.json(snapshot);
+
+  res.json(hydratePacoteSnapshot(snapshot, baseMensal, mes, ano));
+}));
+
+app.post('/api/pacotes-aula/base/importar', authRequired, requireRoles('admin', 'manager'), upload.any(), asyncHandler(async (req, res) => {
+  const uploadedFiles = req.files || (req.file ? [req.file] : []);
+  if (!uploadedFiles.length) {
+    return res.status(400).json({ error: 'Selecione a planilha de Comercial -> Contrato (.xls ou .xlsx).' });
+  }
+
+  const codigoFranquia = Number(req.body.codigoFranquia || 1);
+  const mes = Number(req.body.mes);
+  const ano = Number(req.body.ano);
+  const apenasContendoAtiv = String(req.body.apenasContendoAtiv ?? 'true').toLowerCase() !== 'false';
+
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+
+  const file = uploadedFiles[0];
+  let parsed;
+  try {
+    parsed = parsePlanilhaBaseComercial(file.buffer, { mes, ano, apenasContendoAtiv });
+  } catch (error) {
+    return res.status(400).json({ error: error.message || 'Falha ao ler a planilha de Base Inicial.' });
+  }
+
+  const existingSnapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+  const nomeFranquia = normalizeText(req.body.nomeFranquia) || parsed.nomeFranquiaDetectado || existingSnapshot?.nomeFranquia || `Franquia #${codigoFranquia}`;
+
+  const baseMensal = await savePacoteBaseMensal({
+    codigo_franquia: codigoFranquia,
+    nomeFranquia,
+    mes,
+    ano,
+    travada: true,
+    origem: 'PLANILHA_COMERCIAL',
+    arquivo_origem: file.originalname,
+    qtd_manual_override: null,
+    total_base: parsed.totalBase,
+    total_ativos_inicio: parsed.totalAtivosInicio,
+    total_inativos_inicio: parsed.totalInativosInicio,
+    contratos: parsed.contratos,
+    fechada_em: new Date().toISOString(),
+    fechada_por: req.user.id,
+  });
+
+  let updatedSnapshot = existingSnapshot;
+  if (existingSnapshot) {
+    const hydrated = hydratePacoteSnapshot({ ...existingSnapshot, nomeFranquia }, baseMensal, mes, ano);
+    const toPersist = { ...hydrated };
+    delete toPersist.baseMensal;
+    await savePacoteAulaSnapshot(toPersist);
+    updatedSnapshot = toPersist;
+  }
+
+  io.emit('pacotes:updated', { codigoFranquia, mes, ano, totalBaseFixa: parsed.totalBase });
+  const activity = await addActivity('PACOTES_BASE', `Base fixa de ${mes}/${ano} travada via planilha (${parsed.totalBase} contratos: ${parsed.totalAtivosInicio} ativos + ${parsed.totalInativosInicio} inativos)`, {
+    codigoFranquia,
+    mes,
+    ano,
+    arquivo: file.originalname,
+    totalBase: parsed.totalBase,
+  }, req.user.id);
+  io.emit('activity', activity);
+
+  res.json({
+    message: `Base fixa travada com ${parsed.totalBase} contratos (${parsed.totalAtivosInicio} ativos e ${parsed.totalInativosInicio} inativos).`,
+    importStats: {
+      arquivo: file.originalname,
+      totalLidos: parsed.totalLidos,
+      totalBase: parsed.totalBase,
+      totalAtivosInicio: parsed.totalAtivosInicio,
+      totalInativosInicio: parsed.totalInativosInicio,
+      ignoradosAlunosNovos: parsed.ignoradosAlunosNovos,
+      ignoradosForaFiltroAtiv: parsed.ignoradosForaFiltroAtiv,
+    },
+    snapshot: hydratePacoteSnapshot(updatedSnapshot, baseMensal, mes, ano),
+  });
+}));
+
+app.post('/api/pacotes-aula/importar-gestao', authRequired, requireRoles('admin', 'manager'), upload.any(), asyncHandler(async (req, res) => {
+  const uploadedFiles = req.files || (req.file ? [req.file] : []);
+  if (!uploadedFiles.length) {
+    return res.status(400).json({ error: 'Selecione a planilha do Gestão de Pacotes (.xlsx ou .xls).' });
+  }
+
+  const codigoFranquia = Number(req.body.codigoFranquia || 1);
+  const mes = Number(req.body.mes);
+  const ano = Number(req.body.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+
+  const existingSnapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+  let baseMensal = await getPacoteBaseMensal(codigoFranquia, mes, ano);
+  let nomeFranquia = normalizeText(req.body.nomeFranquia) || existingSnapshot?.nomeFranquia || baseMensal?.nomeFranquia || `Franquia #${codigoFranquia}`;
+
+  let commercialFile = null;
+  let gestaoFile = null;
+
+  for (const file of uploadedFiles) {
+    const tipo = detectarTipoPlanilhaPacotes(file.buffer);
+    if (tipo === 'GESTAO_PACOTES') gestaoFile = file;
+    else if (tipo === 'COMERCIAL_CONTRATO') commercialFile = file;
+  }
+
+  // Se enviou também (ou apenas) a planilha Comercial -> Contrato, trava/atualiza a Base Fixa ("ativ")
+  if (commercialFile) {
+    try {
+      const parsedBase = parsePlanilhaBaseComercial(commercialFile.buffer, { mes, ano, apenasContendoAtiv: true });
+      if (parsedBase.nomeFranquiaDetectado) nomeFranquia = parsedBase.nomeFranquiaDetectado;
+      baseMensal = await savePacoteBaseMensal({
+        codigo_franquia: codigoFranquia,
+        nomeFranquia,
+        mes,
+        ano,
+        travada: true,
+        origem: 'PLANILHA_COMERCIAL',
+        arquivo_origem: commercialFile.originalname,
+        qtd_manual_override: null,
+        total_base: parsedBase.totalBase,
+        total_ativos_inicio: parsedBase.totalAtivosInicio,
+        total_inativos_inicio: parsedBase.totalInativosInicio,
+        contratos: parsedBase.contratos,
+        fechada_em: new Date().toISOString(),
+        fechada_por: req.user.id,
+      });
+    } catch (error) {
+      if (!gestaoFile) {
+        return res.status(400).json({ error: error.message || 'Não foi possível ler a planilha enviada.' });
+      }
+    }
+  }
+
+  if (!gestaoFile) {
+    if (commercialFile && baseMensal) {
+      return res.json(hydratePacoteSnapshot(existingSnapshot, baseMensal, mes, ano));
+    }
+    return res.status(400).json({
+      error: 'A planilha enviada não contém as colunas do Gestão de Pacotes ("Qtd Aula Realizada" / "Percentual Pacote"). Exporte em Pedagógico -> Gestão de Pacotes.',
+    });
+  }
+
+  let rawItems;
+  try {
+    rawItems = parsePlanilhaGestaoPacotes(gestaoFile.buffer);
+  } catch (error) {
+    return res.status(400).json({ error: error.message || 'Não foi possível processar a planilha de Gestão de Pacotes.' });
+  }
+
+  // Preservar telefones e status de contratos que já constavam na cópia anterior
+  if (existingSnapshot?.pacotesCompilado?.length) {
+    const prevByContrato = new Map(
+      existingSnapshot.pacotesCompilado.map((row) => [Number(row.contrato), row])
+    );
+    rawItems = rawItems.map((item) => {
+      const prev = prevByContrato.get(Number(item.contrato));
+      if (!prev) return item;
+      return {
+        ...item,
+        telefoneAluno: item.telefoneAluno || prev.telefoneAluno || '',
+        telefoneResponsavel: item.telefoneResponsavel || prev.telefoneResponsavel || '',
+        turno: item.turno || prev.turno || '',
+      };
+    });
+  }
+
+  if (!baseMensal) {
+    const autoBase = buildBaseDocFromItems(rawItems, {
+      codigoFranquia,
+      nomeFranquia,
+      mes,
+      ano,
+      origem: 'PLANILHA_GESTAO_PACOTES',
+      arquivoOrigem: gestaoFile.originalname,
+      userId: req.user.id,
+    });
+    baseMensal = await savePacoteBaseMensal(autoBase);
+  }
+
+  const availability = availableLessons(mes, ano, new Date());
+  const reconciled = reconcileAndSummarizePacotes(rawItems, {
+    baseMensal,
+    month: mes,
+    year: ano,
+    availableCount: availability.lessons,
+    weekNumber: availability.week,
+  });
+
+  const snapshot = {
+    codigoFranquia,
+    nomeFranquia,
+    mes,
+    ano,
+    numeroSemanaConsiderada: availability.week,
+    qtdAulaDisponivelPadrao: availability.lessons,
+    ehMesCorrente: availability.isCurrentMonth,
+    ultimaSincronizacaoEm: new Date().toISOString(),
+    resumo: reconciled.resumo,
+    porEducador: reconciled.porEducador,
+    educadoresDisponiveis: reconciled.educadoresDisponiveis,
+    pacotesCompilado: reconciled.pacotesCompilado,
+    pacotesDetalhado: existingSnapshot?.pacotesDetalhado || [],
+    totalContratosProcessados: reconciled.pacotesCompilado.length,
+    fonte: `Gestão de Pacotes (${gestaoFile.originalname})`,
+    fonteAulas: 'GESTAO_PACOTES',
+    snapshotId: crypto.randomUUID(),
+  };
+
+  await savePacoteAulaSnapshot(snapshot);
+  io.emit('pacotes:updated', { codigoFranquia, mes, ano, totalBaseFixa: snapshot.resumo?.totalBaseFixa });
+
+  const activity = await addActivity('PACOTES_IMPORT', `Aulas concluídas atualizadas via Gestão de Pacotes para ${mes}/${ano} (${rawItems.length} registros)`, {
+    codigoFranquia,
+    mes,
+    ano,
+    arquivo: gestaoFile.originalname,
+  }, req.user.id);
+  io.emit('activity', activity);
+
+  res.json(hydratePacoteSnapshot(snapshot, baseMensal, mes, ano));
+}));
+
+app.post('/api/pacotes-aula/base/fechar-moveedu', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.body.codigoFranquia);
+  const mes = Number(req.body.mes);
+  const ano = Number(req.body.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+
+  const snapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+  if (!snapshot || !Array.isArray(snapshot.pacotesCompilado) || !snapshot.pacotesCompilado.length) {
+    return res.status(400).json({ error: 'Atualize os dados pelo MoveEdu ou importe uma planilha antes de travar a base.' });
+  }
+
+  const built = buildBaseDocFromItems(snapshot.pacotesCompilado, {
+    codigoFranquia,
+    nomeFranquia: snapshot.nomeFranquia,
+    mes,
+    ano,
+    origem: 'MOVEEDU_DIA_1',
+    userId: req.user.id,
+  });
+  const baseMensal = await savePacoteBaseMensal(built);
+  const hydrated = hydratePacoteSnapshot(snapshot, baseMensal, mes, ano);
+  const toPersist = { ...hydrated };
+  delete toPersist.baseMensal;
+  await savePacoteAulaSnapshot(toPersist);
+
+  io.emit('pacotes:updated', { codigoFranquia, mes, ano, totalBaseFixa: baseMensal.total_base });
+  res.json(hydrated);
+}));
+
+app.put('/api/pacotes-aula/base', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.body.codigoFranquia);
+  const mes = Number(req.body.mes);
+  const ano = Number(req.body.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+
+  const [snapshot, currentBase] = await Promise.all([
+    getPacoteAulaSnapshot(codigoFranquia, mes, ano),
+    getPacoteBaseMensal(codigoFranquia, mes, ano),
+  ]);
+
+  const rawManual = req.body.qtdManualOverride;
+  const qtdManualOverride = rawManual === null || rawManual === '' || rawManual === undefined
+    ? null
+    : Math.max(1, Math.round(Number(rawManual)));
+
+  if (qtdManualOverride !== null && !Number.isFinite(qtdManualOverride)) {
+    return res.status(400).json({ error: 'Informe uma quantidade numérica válida para a base.' });
+  }
+
+  let baseDoc = currentBase;
+  if (!baseDoc) {
+    baseDoc = buildBaseDocFromItems(snapshot?.pacotesCompilado || [], {
+      codigoFranquia,
+      nomeFranquia: normalizeText(req.body.nomeFranquia) || snapshot?.nomeFranquia || `Franquia #${codigoFranquia}`,
+      mes,
+      ano,
+      origem: qtdManualOverride ? 'QUANTIDADE_MANUAL' : 'MOVEEDU_DIA_1',
+      userId: req.user.id,
+    });
+  }
+
+  const nextBase = await savePacoteBaseMensal({
+    ...baseDoc,
+    travada: req.body.travada !== undefined ? Boolean(req.body.travada) : true,
+    origem: qtdManualOverride ? 'QUANTIDADE_MANUAL' : baseDoc.origem,
+    qtd_manual_override: qtdManualOverride,
+    total_base: qtdManualOverride || (Array.isArray(baseDoc.contratos) ? baseDoc.contratos.length : 0),
+    fechada_por: req.user.id,
+  });
+
+  if (snapshot) {
+    const hydrated = hydratePacoteSnapshot(snapshot, nextBase, mes, ano);
+    const toPersist = { ...hydrated };
+    delete toPersist.baseMensal;
+    await savePacoteAulaSnapshot(toPersist);
+    return res.json(hydrated);
+  }
+
+  res.json(hydratePacoteSnapshot(null, nextBase, mes, ano));
+}));
+
+app.delete('/api/pacotes-aula/base', authRequired, requireRoles('admin', 'manager'), asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.query.codigoFranquia);
+  const mes = Number(req.query.mes);
+  const ano = Number(req.query.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+
+  await deletePacoteBaseMensal(codigoFranquia, mes, ano);
+  const snapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+  if (snapshot) {
+    const hydrated = hydratePacoteSnapshot(snapshot, null, mes, ano);
+    const toPersist = { ...hydrated };
+    delete toPersist.baseMensal;
+    await savePacoteAulaSnapshot(toPersist);
+    return res.json(hydrated);
+  }
+  res.json(null);
 }));
 
 app.post('/api/auth/refresh', asyncHandler(async (req, res) => {
