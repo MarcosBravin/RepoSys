@@ -117,6 +117,7 @@ export const api = {
   fecharBasePacotesMoveEdu: (data) => client.post('/pacotes-aula/base/fechar-moveedu', data).then((r) => r.data),
   configurarBasePacotesAula: (data) => client.put('/pacotes-aula/base', data).then((r) => r.data),
   removerBasePacotesAula: (params) => client.delete('/pacotes-aula/base', { params }).then((r) => r.data),
+  configurarInglesPacotesAula: (data) => client.put('/pacotes-aula/config-ingles', data).then((r) => r.data),
   getFaltas: (params = {}) => client.get('/faltas', { params }).then((r) => r.data),
   getFalta: (id) => client.get(`/faltas/${id}`).then((r) => r.data),
   createFalta: (data) => client.post('/faltas', data).then((r) => r.data),

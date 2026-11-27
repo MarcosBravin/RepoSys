@@ -161,6 +161,26 @@ async function setMetaValue(key, value) {
   );
 }
 
+async function getPacoteFranquiaConfig(codigoFranquia) {
+  const raw = await getMetaValue(`pacotes_config_${Number(codigoFranquia)}`);
+  return {
+    educadoresIngles: Array.isArray(raw?.educadoresIngles) ? raw.educadoresIngles : [],
+    contratosIngles: Array.isArray(raw?.contratosIngles) ? raw.contratosIngles.map(Number).filter(Boolean) : [],
+    contratosExcluidosIngles: Array.isArray(raw?.contratosExcluidosIngles) ? raw.contratosExcluidosIngles.map(Number).filter(Boolean) : [],
+  };
+}
+
+async function savePacoteFranquiaConfig(codigoFranquia, config = {}) {
+  const normalized = {
+    educadoresIngles: Array.from(new Set((config.educadoresIngles || []).map((v) => normalizeText(v)).filter(Boolean))),
+    contratosIngles: Array.from(new Set((config.contratosIngles || []).map(Number).filter((n) => Number.isFinite(n) && n > 0))),
+    contratosExcluidosIngles: Array.from(new Set((config.contratosExcluidosIngles || []).map(Number).filter((n) => Number.isFinite(n) && n > 0))),
+    updated_at: new Date().toISOString(),
+  };
+  await setMetaValue(`pacotes_config_${Number(codigoFranquia)}`, normalized);
+  return normalized;
+}
+
 async function resetDatabaseIfRequested() {
   if (!['true', 'once'].includes(RESET_DB_ON_START)) return;
 
@@ -1308,6 +1328,8 @@ module.exports = {
   getPacoteBaseMensal,
   deletePacoteBaseMensal,
   listKnownPacoteFranchises,
+  getPacoteFranquiaConfig,
+  savePacoteFranquiaConfig,
   sanitizeUser,
   syncFaltasFromAuditoria,
   updateFalta,

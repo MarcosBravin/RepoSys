@@ -35,6 +35,42 @@ function isStatusInativo(status = '') {
   return norm.includes('inativ') || norm.includes('desist') || norm.includes('suspens');
 }
 
+function isTextIngles(value = '') {
+  const norm = normalizePlain(value);
+  return /\bingles\b|\benglish\b|\bidioma|\bkids\b|\bteens\b/.test(norm);
+}
+
+function computeScheduleProfile({ qtdAgendamento = 0, diasAgendamento = '', horasAgendamento = '' }) {
+  const diasList = String(diasAgendamento || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const horasList = String(horasAgendamento || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const qtdDias = diasList.length || (horasList.length > 0 ? 1 : 1);
+  const agCount = numeric(qtdAgendamento, 0) > 0
+    ? numeric(qtdAgendamento, 0)
+    : (horasList.length > 0 ? horasList.length : 2);
+
+  // Regra operacional: normalmente o aluno faz 2 aulas por ida à unidade (1 dia x 2h),
+  // com ressalva de quem faz 1 aula por dia ou possui mais agendamentos (3+ horários/semana).
+  const aulasPorDia = Math.max(1, Math.round(agCount / Math.max(1, qtdDias)));
+
+  let tipoRotina = 'PADRAO_2_POR_DIA';
+  let labelRotina = '2 aulas/dia (padrão)';
+  if (agCount > 2) {
+    tipoRotina = 'MAIS_AGENDAMENTOS';
+    labelRotina = `${agCount} agend./sem (${aulasPorDia} aula${aulasPorDia > 1 ? 's' : ''}/dia)`;
+  } else if (aulasPorDia === 1) {
+    tipoRotina = 'UMA_AULA_POR_DIA';
+    labelRotina = agCount === 1 ? '1 aula/dia (1x/sem)' : `1 aula/dia (${qtdDias}x/sem)`;
+  }
+
+  return {
+    qtdAgendamentoEfetivo: agCount,
+    qtdDiasSemana: qtdDias,
+    aulasPorDia,
+    tipoRotina,
+    labelRotina,
+  };
+}
+
 function franchiseList(login) {
   const collaboratorCandidates = field(login, 'ColaboradorFranquias', 'RegioesColaborador', 'Logins');
   const candidates = asArray(collaboratorCandidates).length
@@ -302,6 +338,7 @@ function buildBaseDocFromItems(items = [], { codigoFranquia, nomeFranquia = '', 
         educador: text(item.educador, 'Sem educador'),
         status_inicial: status,
         tipo_contrato: text(item.tipoContrato || item.tipo_contrato, 'Normal'),
+        eh_ingles: Boolean(item.ehIngles || item.eh_ingles || isTextIngles(item.formacao) || isTextIngles(item.cursos)),
         data_cadastro: item.dataCadastro || item.data_cadastro || null,
         telefone_aluno: text(item.telefoneAluno || item.telefone_aluno),
         telefone_responsavel: text(item.telefoneResponsavel || item.telefone_responsavel),
@@ -332,10 +369,28 @@ function buildBaseDocFromItems(items = [], { codigoFranquia, nomeFranquia = '', 
   };
 }
 
-function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, month, year, availableCount, weekNumber } = {}) {
+function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, franquiaConfig = null, month, year, availableCount, weekNumber } = {}) {
   const availability = availableCount != null && weekNumber != null
     ? { lessons: Number(availableCount), week: Number(weekNumber) }
     : availableLessons(month, year, new Date());
+
+  const educadoresInglesSet = new Set(
+    (Array.isArray(franquiaConfig?.educadoresIngles) ? franquiaConfig.educadoresIngles : []).map((e) => normalizePlain(e))
+  );
+  const contratosInglesSet = new Set(
+    (Array.isArray(franquiaConfig?.contratosIngles) ? franquiaConfig.contratosIngles : []).map(Number)
+  );
+  const contratosExcluidosInglesSet = new Set(
+    (Array.isArray(franquiaConfig?.contratosExcluidosIngles) ? franquiaConfig.contratosExcluidosIngles : []).map(Number)
+  );
+
+  const checkEhIngles = ({ contrato, educador, formacao, cursos, rawFlag, baseFlag }) => {
+    if (contratosExcluidosInglesSet.has(Number(contrato))) return false;
+    if (contratosInglesSet.has(Number(contrato))) return true;
+    if (rawFlag || baseFlag) return true;
+    if (educador && educadoresInglesSet.has(normalizePlain(educador))) return true;
+    return isTextIngles(formacao) || isTextIngles(cursos);
+  };
 
   const hasLockedBase = Boolean(baseMensal && baseMensal.travada !== false && Array.isArray(baseMensal.contratos) && baseMensal.contratos.length > 0);
   const baseMap = new Map(
@@ -354,6 +409,9 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
     const isNewStudent = String(raw.alunoNovo || 'Não').toLowerCase() === 'sim';
     const currentStatus = text(raw.statusContrato, baseEntry?.status_inicial || 'Ativo');
     const initialStatus = text(baseEntry?.status_inicial || raw.statusInicialBase, currentStatus);
+    const resolvedEducador = text(raw.educador, baseEntry?.educador || 'Sem educador') === 'Sem educador' && baseEntry?.educador
+      ? baseEntry.educador
+      : text(raw.educador, baseEntry?.educador || 'Sem educador');
 
     let pertenceBaseFixa;
     if (isNewStudent) {
@@ -365,16 +423,29 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
       pertenceBaseFixa = statusContainsAtiv(currentStatus) || normCurrent.includes('conclu') || normCurrent.includes('cancel');
     }
 
-    const totalLessons = Math.max(0, numeric(raw.qtdAulaRealizadaTotal ?? raw.qtdAulaRealizada, 0) + numeric(raw.qtdAulaExtra, 0) - (raw.qtdAulaRealizadaTotal != null ? numeric(raw.qtdAulaExtra, 0) : 0));
+    const ehIngles = checkEhIngles({
+      contrato,
+      educador: resolvedEducador,
+      formacao: raw.formacao,
+      cursos: raw.cursos,
+      rawFlag: raw.ehIngles,
+      baseFlag: baseEntry?.eh_ingles,
+    });
+
     const rawLessons = raw.qtdAulaRealizadaTotal != null
       ? Math.max(0, numeric(raw.qtdAulaRealizadaTotal, 0))
       : Math.max(0, numeric(raw.qtdAulaRealizada, 0));
-    const qtdAulaPacote = Math.min(8, rawLessons);
-    const qtdAulaExtra = raw.qtdAulaExtra != null && rawLessons <= 8
-      ? Math.max(0, numeric(raw.qtdAulaExtra, 0))
-      : Math.max(0, rawLessons - 8);
-    const percentualPacote = Math.min(100, Math.round((qtdAulaPacote / 8) * 10000) / 100);
-    const estimativa = text(raw.estimativaConclusaoAulas) || estimate(qtdAulaPacote, availability.lessons);
+
+    // Regra de Inglês: alunos com formações em inglês automaticamente já têm pacote 100% válido (8/8) na porcentagem final
+    const pacoteValidoIngles = Boolean(ehIngles && pertenceBaseFixa);
+    const qtdAulaPacote = pacoteValidoIngles ? 8 : Math.min(8, rawLessons);
+    const qtdAulaExtra = pacoteValidoIngles
+      ? Math.max(0, rawLessons - 8)
+      : (raw.qtdAulaExtra != null && rawLessons <= 8 ? Math.max(0, numeric(raw.qtdAulaExtra, 0)) : Math.max(0, rawLessons - 8));
+    const percentualPacote = pacoteValidoIngles ? 100 : Math.min(100, Math.round((qtdAulaPacote / 8) * 10000) / 100);
+    const estimativa = pacoteValidoIngles
+      ? 'Pacote válido (Inglês)'
+      : (text(raw.estimativaConclusaoAulas) || estimate(qtdAulaPacote, availability.lessons));
     const movimentacaoMes = classifyMovimentacaoMes({
       pertenceBaseFixa,
       isNewStudent,
@@ -382,35 +453,55 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
       statusInicialBase: initialStatus,
     });
 
-    const presencasVal = numeric(raw.presencas, 0);
-    const totalConcluidas = qtdAulaPacote + qtdAulaExtra;
-    const deltaRetencao = Math.max(0, presencasVal - totalConcluidas);
+    const presencasVal = numeric(raw.presencas, numeric(baseEntry?.presencas_comercial, 0));
+    const faltasVal = numeric(raw.faltas, numeric(baseEntry?.faltas_comercial, 0));
+    const reposicoesVal = numeric(raw.reposicoes, numeric(baseEntry?.reposicoes_comercial, 0));
+    const totalConcluidas = pacoteValidoIngles ? Math.max(8, rawLessons) : (qtdAulaPacote + qtdAulaExtra);
+    const deltaRetencao = pacoteValidoIngles ? 0 : Math.max(0, presencasVal - totalConcluidas);
+    const faltasLiquidas = Math.max(0, faltasVal - reposicoesVal);
+
+    const scheduleProfile = computeScheduleProfile({
+      qtdAgendamento: raw.qtdAgendamento,
+      diasAgendamento: raw.diasAgendamento,
+      horasAgendamento: raw.horasAgendamento,
+    });
+    const aulasFaltantesPacote = Math.max(0, 8 - qtdAulaPacote);
+    const idasRestantesPacote = aulasFaltantesPacote > 0
+      ? Math.ceil(aulasFaltantesPacote / scheduleProfile.aulasPorDia)
+      : 0;
 
     enriched.push({
       ...raw,
       contrato,
       contratoCurso: Number(raw.contratoCurso || contrato),
       aluno: text(raw.aluno, baseEntry?.aluno || `Contrato #${contrato}`),
-      educador: text(raw.educador, baseEntry?.educador || 'Sem educador') === 'Sem educador' && baseEntry?.educador
-        ? baseEntry.educador
-        : text(raw.educador, baseEntry?.educador || 'Sem educador'),
+      educador: resolvedEducador,
       statusContrato: currentStatus,
       statusInicialBase: initialStatus,
       tipoContrato: text(raw.tipoContrato, baseEntry?.tipo_contrato || 'Normal'),
       alunoNovo: isNewStudent ? 'Sim' : 'Não',
       pertenceBaseFixa,
+      ehIngles,
+      pacoteValidoIngles,
+      ausenteGestaoPacotes: false,
       movimentacaoMes,
       qtdAulaRealizada: qtdAulaPacote,
       qtdAulaRealizadaTotal: totalConcluidas,
       qtdAulaExtra,
       percentualPacote,
       estimativaConclusaoAulas: estimativa,
-      aulaSemanalRealizada: text(raw.aulaSemanalRealizada, qtdAulaPacote > 0 ? 'Sim' : 'Não'),
+      aulaSemanalRealizada: pacoteValidoIngles ? 'Sim' : text(raw.aulaSemanalRealizada, qtdAulaPacote > 0 ? 'Sim' : 'Não'),
       presencas: presencasVal,
-      faltas: numeric(raw.faltas, 0),
-      reposicoes: numeric(raw.reposicoes, 0),
-      porcentagemPresenca: numeric(raw.porcentagemPresenca, 0),
+      faltas: faltasVal,
+      reposicoes: reposicoesVal,
+      faltasLiquidas,
+      porcentagemPresenca: numeric(raw.porcentagemPresenca, numeric(baseEntry?.pct_presenca_comercial, 0)),
       deltaRetencao,
+      aulasPorDia: scheduleProfile.aulasPorDia,
+      qtdDiasSemana: scheduleProfile.qtdDiasSemana,
+      tipoRotina: scheduleProfile.tipoRotina,
+      labelRotina: scheduleProfile.labelRotina,
+      idasRestantesPacote,
       telefoneAluno: text(raw.telefoneAluno, baseEntry?.telefone_aluno || ''),
       telefoneResponsavel: text(raw.telefoneResponsavel, baseEntry?.telefone_responsavel || ''),
       turno: text(raw.turno, baseEntry?.turno || inferTurno(raw.horasAgendamento || '')),
@@ -427,6 +518,21 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
 
       const initialStatus = text(baseEntry.status_inicial, 'Ativo');
       const currentStatus = text(baseEntry.status_atual, initialStatus);
+      const educadorBase = text(baseEntry.educador, 'Sem educador');
+      const ehIngles = checkEhIngles({
+        contrato,
+        educador: educadorBase,
+        formacao: baseEntry.formacao || '',
+        cursos: '',
+        rawFlag: false,
+        baseFlag: baseEntry.eh_ingles,
+      });
+      const pacoteValidoIngles = Boolean(ehIngles);
+      const presencasBase = numeric(baseEntry.presencas_comercial, 0);
+      const faltasBase = numeric(baseEntry.faltas_comercial, 0);
+      const reposicoesBase = numeric(baseEntry.reposicoes_comercial, 0);
+      const pctPresBase = numeric(baseEntry.pct_presenca_comercial, 0);
+
       const movimentacaoMes = classifyMovimentacaoMes({
         pertenceBaseFixa: true,
         isNewStudent: false,
@@ -440,29 +546,38 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
         statusContrato: currentStatus,
         statusInicialBase: initialStatus,
         tipoContrato: text(baseEntry.tipo_contrato, 'Normal'),
-        educador: text(baseEntry.educador, 'Sem educador'),
+        educador: educadorBase,
         aluno: text(baseEntry.aluno, `Contrato #${contrato}`),
         alunoNovo: 'Não',
         pertenceBaseFixa: true,
+        ehIngles,
+        pacoteValidoIngles,
+        ausenteGestaoPacotes: rawCompiled.length > 0,
         movimentacaoMes,
-        percentualPacote: 0,
-        qtdAulaRealizada: 0,
-        qtdAulaRealizadaTotal: 0,
+        percentualPacote: pacoteValidoIngles ? 100 : 0,
+        qtdAulaRealizada: pacoteValidoIngles ? 8 : 0,
+        qtdAulaRealizadaTotal: pacoteValidoIngles ? 8 : 0,
         qtdAulaExtra: 0,
-        formacao: 'Base inicial (sem formação ativa na última consulta)',
+        formacao: pacoteValidoIngles ? 'Formação Inglês (Pacote Válido)' : 'Fora da listagem do Gestão de Pacotes',
         codigoStatusFormacao: 0,
         statusFormacao: currentStatus,
         cursos: '',
         diasAgendamento: '',
         horasAgendamento: '',
-        qtdAgendamento: 0,
-        estimativaConclusaoAulas: 'Não realizou aula no mês',
-        aulaSemanalRealizada: 'Não',
-        presencas: 0,
-        faltas: 0,
-        reposicoes: 0,
-        porcentagemPresenca: 0,
-        deltaRetencao: 0,
+        qtdAgendamento: 2,
+        estimativaConclusaoAulas: pacoteValidoIngles ? 'Pacote válido (Inglês)' : 'Não realizou aula no mês',
+        aulaSemanalRealizada: pacoteValidoIngles ? 'Sim' : 'Não',
+        presencas: presencasBase,
+        faltas: faltasBase,
+        reposicoes: reposicoesBase,
+        faltasLiquidas: Math.max(0, faltasBase - reposicoesBase),
+        porcentagemPresenca: pctPresBase,
+        deltaRetencao: pacoteValidoIngles ? 0 : Math.max(0, presencasBase),
+        aulasPorDia: 2,
+        qtdDiasSemana: 1,
+        tipoRotina: 'PADRAO_2_POR_DIA',
+        labelRotina: '2 aulas/dia (padrão)',
+        idasRestantesPacote: pacoteValidoIngles ? 0 : 4,
         telefoneAluno: text(baseEntry.telefone_aluno),
         telefoneResponsavel: text(baseEntry.telefone_responsavel),
         turno: text(baseEntry.turno),
@@ -498,6 +613,10 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
         statusInicialBase: row.statusInicialBase,
         statusContrato: row.statusContrato,
         movimentacaoMes: row.movimentacaoMes,
+        ehIngles: Boolean(row.ehIngles),
+        pacoteValidoIngles: Boolean(row.pacoteValidoIngles),
+        ausenteGestaoPacotes: Boolean(row.ausenteGestaoPacotes),
+        tipoRotina: row.tipoRotina,
         lessonsTotal: numeric(row.qtdAulaRealizadaTotal ?? row.qtdAulaRealizada, 0),
         presencas: numeric(row.presencas, 0),
         faltas: numeric(row.faltas, 0),
@@ -506,7 +625,13 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
         aulaSemanalRealizada: row.aulaSemanalRealizada,
       });
     } else {
-      prev.lessonsTotal += numeric(row.qtdAulaRealizadaTotal ?? row.qtdAulaRealizada, 0);
+      if (row.ehIngles) {
+        prev.ehIngles = true;
+        prev.pacoteValidoIngles = true;
+      }
+      prev.lessonsTotal = prev.pacoteValidoIngles
+        ? Math.max(8, prev.lessonsTotal + numeric(row.qtdAulaRealizadaTotal ?? row.qtdAulaRealizada, 0))
+        : prev.lessonsTotal + numeric(row.qtdAulaRealizadaTotal ?? row.qtdAulaRealizada, 0);
       prev.presencas += numeric(row.presencas, 0);
       prev.faltas += numeric(row.faltas, 0);
       prev.porcentagemPresenca = Math.max(prev.porcentagemPresenca, numeric(row.porcentagemPresenca, 0));
@@ -551,8 +676,12 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
       ['Abaixo do estimado', 'Muito abaixo do estimado', 'Não realizou aula no mês'].includes(c.estimativaConclusaoAulas)
     )
   ).length;
-  const totalComRetencaoBase = baseContracts.filter((c) => c.presencas > c.lessonsTotal).length;
-  const totalAulasRetidasBase = baseContracts.reduce((sum, c) => sum + Math.max(0, c.presencas - c.lessonsTotal), 0);
+  const totalComRetencaoBase = baseContracts.filter((c) => !c.pacoteValidoIngles && c.presencas > c.lessonsTotal).length;
+  const totalAulasRetidasBase = baseContracts.reduce((sum, c) => sum + (c.pacoteValidoIngles ? 0 : Math.max(0, c.presencas - c.lessonsTotal)), 0);
+  const totalInglesBase = baseContracts.filter((c) => c.pacoteValidoIngles).length;
+  const totalAusentesGestaoSemIngles = baseContracts.filter((c) => c.ausenteGestaoPacotes && !c.pacoteValidoIngles && !isStatusInativo(c.statusContrato)).length;
+  const totalMaisAgendamentosBase = baseContracts.filter((c) => c.tipoRotina === 'MAIS_AGENDAMENTOS').length;
+  const totalUmaAulaPorDiaBase = baseContracts.filter((c) => c.tipoRotina === 'UMA_AULA_POR_DIA').length;
 
   const mediaPercentualPresenca = detectedBaseCount > 0
     ? Math.round((baseContracts.reduce((sum, c) => sum + c.porcentagemPresenca, 0) / detectedBaseCount) * 100) / 100
@@ -570,6 +699,7 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
         inativosBase: 0,
         mantidosConcluidosCancelados: 0,
         concluidos8Aulas: 0,
+        inglesValidos: 0,
         zerados: 0,
         atrasados: 0,
         retencaoAlunos: 0,
@@ -589,7 +719,8 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
     ed.aulasMetaBase += 8;
     ed.aulasRealizadasBase += Math.min(8, c.lessonsTotal);
     ed.somaPresenca += c.porcentagemPresenca;
-    if (c.presencas > c.lessonsTotal) {
+    if (c.pacoteValidoIngles) ed.inglesValidos += 1;
+    if (!c.pacoteValidoIngles && c.presencas > c.lessonsTotal) {
       ed.retencaoAlunos += 1;
       ed.aulasRetidas += (c.presencas - c.lessonsTotal);
     }
@@ -618,6 +749,7 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
       inativosBase: ed.inativosBase,
       mantidosConcluidosCancelados: ed.mantidosConcluidosCancelados,
       concluidos8Aulas: ed.concluidos8Aulas,
+      inglesValidos: ed.inglesValidos,
       zerados: ed.zerados,
       atrasados: ed.atrasados,
       retencaoAlunos: ed.retencaoAlunos,
@@ -664,6 +796,10 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
     totalSemAulaNoMes,
     totalComRetencaoBase,
     totalAulasRetidasBase,
+    totalInglesBase,
+    totalAusentesGestaoSemIngles,
+    totalMaisAgendamentosBase,
+    totalUmaAulaPorDiaBase,
     mediaPercentualPacote: percentualPacoteBase,
     mediaPercentualPresenca,
     // Fora da base (informativo separado)
@@ -680,12 +816,13 @@ function reconcileAndSummarizePacotes(rawCompiled = [], { baseMensal = null, mon
   };
 }
 
-function buildSnapshotFromBaseOnly(baseMensal) {
+function buildSnapshotFromBaseOnly(baseMensal, franquiaConfig = null) {
   const month = Number(baseMensal.mes);
   const year = Number(baseMensal.ano);
   const availability = availableLessons(month, year, new Date());
   const { pacotesCompilado, resumo, porEducador, educadoresDisponiveis } = reconcileAndSummarizePacotes([], {
     baseMensal,
+    franquiaConfig,
     month,
     year,
     availableCount: availability.lessons,
@@ -772,6 +909,10 @@ function parsePlanilhaBaseComercial(buffer, { mes, ano, apenasContendoAtiv = tru
   const colTelAluno = findCol(headers, ['telefone aluno', 'celular aluno', 'telefone', 'celular']);
   const colTelResp = findCol(headers, ['telefone responsavel', 'celular responsavel']);
   const colTurno = findCol(headers, ['turno']);
+  const colPresencas = findCol(headers, ['presencas', 'presenca']);
+  const colFaltas = findCol(headers, ['faltas', 'falta']);
+  const colReposicoes = findCol(headers, ['reposicoes', 'reposicao']);
+  const colPctPresenca = findCol(headers, ['% presenca', 'percentual presenca']);
 
   if (colContrato === -1) {
     throw new Error('Coluna "Contrato" não encontrada. Exporte a planilha em Comercial -> Contrato.');
@@ -827,6 +968,10 @@ function parsePlanilhaBaseComercial(buffer, { mes, ano, apenasContendoAtiv = tru
         telefone_aluno: colTelAluno !== -1 ? text(row[colTelAluno]) : '',
         telefone_responsavel: colTelResp !== -1 ? text(row[colTelResp]) : '',
         turno: colTurno !== -1 ? text(row[colTurno]) : '',
+        presencas_comercial: colPresencas !== -1 ? numeric(row[colPresencas], 0) : 0,
+        faltas_comercial: colFaltas !== -1 ? numeric(row[colFaltas], 0) : 0,
+        reposicoes_comercial: colReposicoes !== -1 ? numeric(row[colReposicoes], 0) : 0,
+        pct_presenca_comercial: colPctPresenca !== -1 ? numeric(row[colPctPresenca], 0) : 0,
       });
     }
   }
@@ -948,7 +1093,7 @@ async function mapLimit(items, limit, mapper) {
 }
 
 async function syncPackageSnapshot(session, franchiseId, month, year, options = {}) {
-  const { baseMensal = null, onProgress = null } = options;
+  const { baseMensal = null, franquiaConfig = null, onProgress = null } = options;
   const emitProgress = (payload) => {
     if (typeof onProgress === 'function') {
       try { onProgress(payload); } catch (_err) { /* ignore */ }
@@ -1181,29 +1326,41 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
         const subjectId = Number(field(subject, 'CodigoMateria') || 0);
         const degustacao = String(field(subject, 'Degustacao') || 'N').toUpperCase() === 'S';
         const free = freeSubjects.get(subjectId) === true;
-        const classification = text(field(subject, 'Classificacao')).toLowerCase();
-        return !degustacao && !free && classification !== 'ingles';
+        return !degustacao && !free;
       });
       if (!eligibleSubjects.length) continue;
+
+      const courseName = text(field(course, 'NomeCurso'), 'Formação');
+      const ehInglesCourse = isTextIngles(courseName) || eligibleSubjects.some((subject) => {
+        const classification = normalizePlain(text(field(subject, 'Classificacao')));
+        return classification === 'ingles' || isTextIngles(field(subject, 'NomeMateria'));
+      });
 
       const courseSchedules = item.schedules.filter((schedule) => Number(field(schedule, 'CodigoContratoCurso') || firstContractCourseId) === contractCourseId);
       const courseFrequencies = item.presences.filter((presence) => Number(field(presence, 'CodigoContratoCurso') || firstContractCourseId) === contractCourseId);
       const classEntries = [];
       let syntheticId = item.contractId * 10000;
       for (const frequency of courseFrequencies) {
-        const code = Number(field(frequency, 'Codigo') || ++syntheticId);
+        const explicitCode = field(frequency, 'Codigo');
+        const code = explicitCode != null ? Number(explicitCode) : ++syntheticId;
         const kind = text(field(frequency, 'PresencaOuFalta'), 'P').toUpperCase().startsWith('F') ? 'F' : 'P';
         const dateValue = field(frequency, 'Data');
-        const date = new Date(dateValue || 0);
+        const hourStr = timeText(field(frequency, 'Hora'));
+        const dateParts = monthParts(dateValue);
+        const [hh = 0, mm = 0, ss = 0] = hourStr.split(':').map((n) => Number(n) || 0);
+        const date = dateParts
+          ? new Date(dateParts.year, dateParts.month - 1, dateParts.day, hh, mm, ss)
+          : new Date(dateValue || 0);
         if (kind !== 'P') continue;
 
         const frequencyCourseName = text(field(frequency, 'NomeCurso') || field(frequency, 'Materia'));
         const subject = eligibleSubjects.find((candidate) => text(field(candidate, 'NomeMateria')).toLowerCase() === frequencyCourseName.toLowerCase()) ||
           [...eligibleSubjects].sort((a, b) => numeric(field(a, 'Ordem'), 1) - numeric(field(b, 'Ordem'), 1))[0];
         if (!subject || !dateInMonth(dateValue, month, year)) continue;
-        if (classEntries.some((entry) => entry.subjectId === Number(field(subject, 'CodigoContratoCursoMateria')) && (entry.code === code || (entry.date.toDateString() === date.toDateString() && entry.date.getTime() === date.getTime())))) continue;
+        const slotKey = `${dateParts ? `${dateParts.year}-${dateParts.month}-${dateParts.day}` : date.toDateString()}|${hourStr}`;
+        if (classEntries.some((entry) => entry.subjectId === Number(field(subject, 'CodigoContratoCursoMateria')) && ((explicitCode != null && entry.code === code) || entry.slotKey === slotKey))) continue;
         const scheduleKind = text(field(frequency, 'Tipo')).toUpperCase();
-        const frequencyDate = monthParts(dateValue);
+        const frequencyDate = dateParts;
         const hasReplacement = courseSchedules.some((schedule) => {
           const replacement = monthParts(field(schedule, 'DataReposicao'));
           const extra = monthParts(field(schedule, 'DataAvulso'));
@@ -1214,23 +1371,29 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
           const rep = monthParts(field(schedule, 'DataReposicao'));
           return rep && rep.year === frequencyDate?.year && rep.month === frequencyDate?.month && rep.day === frequencyDate?.day;
         }) ? 'Reposição' : (hasReplacement ? 'Avulso' : 'Normal');
-        classEntries.push({ subjectId: Number(field(subject, 'CodigoContratoCursoMateria')), subjectName: text(field(subject, 'NomeMateria')), date, code, type });
+        classEntries.push({ subjectId: Number(field(subject, 'CodigoContratoCursoMateria')), subjectName: text(field(subject, 'NomeMateria')), date, code, slotKey, type });
       }
 
       const monthFrequencies = courseFrequencies.filter((frequency) => dateInMonth(field(frequency, 'Data'), month, year));
       const distinctCount = (predicate) => {
-        let generatedId = item.contractId * 10000;
-        return new Set(monthFrequencies.filter(predicate).map((frequency) => Number(field(frequency, 'Codigo') || ++generatedId))).size;
+        return new Set(monthFrequencies.filter(predicate).map((frequency, idx) => {
+          const explicit = field(frequency, 'Codigo');
+          if (explicit != null) return `id:${explicit}`;
+          const dp = monthParts(field(frequency, 'Data'));
+          const hr = timeText(field(frequency, 'Hora'));
+          return `${dp ? `${dp.year}-${dp.month}-${dp.day}` : idx}|${hr}|${text(field(frequency, 'PresencaOuFalta'))}`;
+        })).size;
       };
       const attendance = distinctCount((frequency) => text(field(frequency, 'PresencaOuFalta'), 'P').toUpperCase().startsWith('P'));
       const absences = distinctCount((frequency) => text(field(frequency, 'PresencaOuFalta'), '').toUpperCase().startsWith('F'));
-      const replacements = distinctCount((frequency) => text(field(frequency, 'Tipo'), '').toUpperCase().startsWith('R'));
+      const replacements = distinctCount((frequency) => text(field(frequency, 'PresencaOuFalta'), 'P').toUpperCase().startsWith('P') && text(field(frequency, 'Tipo'), '').toUpperCase().startsWith('R'));
       const fixedSchedules = courseSchedules.filter((schedule) => !field(schedule, 'DataReposicao') && !field(schedule, 'DataAvulso'));
       const days = [...new Set(fixedSchedules.map((schedule) => {
         const day = Number(field(schedule, 'DiaDaSemana'));
         return WEEKDAYS[day] || text(field(schedule, 'DiaDaSemanaTexto'));
       }).filter(Boolean))];
       const times = [...new Set(fixedSchedules.map((schedule) => timeText(field(schedule, 'HoraInicio'))))];
+      const totalQtdAgendamento = fixedSchedules.reduce((sum, schedule) => sum + Math.max(1, numeric(field(schedule, 'QtdAula'), 1)), 0);
 
       const totalLessons = classEntries.length;
       const packageLessons = Math.min(8, totalLessons);
@@ -1260,7 +1423,6 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
 
       const denominator = attendance + Math.max(0, absences - replacements);
       const attendanceRate = attendance <= 0 || denominator <= 0 ? 0 : Math.min(100, Math.round((attendance / denominator) * 10000) / 100);
-      const courseName = text(field(course, 'NomeCurso'), 'Formação');
       const subjectNames = [...new Set(eligibleSubjects.map((subject) => text(field(subject, 'NomeMateria')).trim()).filter(Boolean))];
       const statusCode = numeric(field(course, 'CodigoStatus'), 1);
 
@@ -1272,9 +1434,10 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
         educador: item.teacher,
         aluno: item.studentName,
         alunoNovo: item.isNewStudent ? 'Sim' : 'Não',
-        percentualPacote: Math.min(100, Math.round((packageLessons / 8) * 10000) / 100),
-        qtdAulaRealizada: packageLessons,
-        qtdAulaRealizadaTotal: totalLessons,
+        ehIngles: ehInglesCourse,
+        percentualPacote: ehInglesCourse && !item.isNewStudent ? 100 : Math.min(100, Math.round((packageLessons / 8) * 10000) / 100),
+        qtdAulaRealizada: ehInglesCourse && !item.isNewStudent ? 8 : packageLessons,
+        qtdAulaRealizadaTotal: ehInglesCourse && !item.isNewStudent ? Math.max(8, totalLessons) : totalLessons,
         qtdAulaExtra: Math.max(0, totalLessons - 8),
         formacao: courseName,
         codigoStatusFormacao: statusCode,
@@ -1282,7 +1445,7 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
         cursos: subjectNames.join(', '),
         diasAgendamento: days.join(', '),
         horasAgendamento: times.join(', '),
-        qtdAgendamento: new Set(fixedSchedules.map((schedule) => Number(field(schedule, 'CodigoAgendamentoAluno') || 0))).size,
+        qtdAgendamento: totalQtdAgendamento,
         estimativaConclusaoAulas: completionEstimate,
         aulaSemanalRealizada: weeklyClassCompleted,
         presencas: attendance,
@@ -1365,6 +1528,7 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
 
   const { pacotesCompilado, resumo, porEducador, educadoresDisponiveis } = reconcileAndSummarizePacotes(rawCompiled, {
     baseMensal: effectiveBase,
+    franquiaConfig,
     month: Number(month),
     year: Number(year),
     availableCount,

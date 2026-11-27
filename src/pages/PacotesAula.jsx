@@ -54,6 +54,7 @@ import CloseIcon from '@mui/icons-material/Close';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import EmojiEventsIcon from '@mui/icons-material/EmojiEvents';
 import SchoolIcon from '@mui/icons-material/School';
+import TranslateIcon from '@mui/icons-material/Translate';
 import { api, getErrorMessage, resolveDia } from '../services/api';
 import { getColors } from '../theme/theme';
 import NewReposicaoDialog from '../components/NewReposicaoDialog';
@@ -119,6 +120,7 @@ const MOVIMENTACAO_CONFIG = {
 
 function getEstimativaColor(estimativa = '') {
   const norm = String(estimativa || '').toLowerCase();
+  if (norm.includes('inglês') || norm.includes('ingles')) return '#06D6A0';
   if (norm.includes('muito acima') || norm.includes('acima')) return '#10B981';
   if (norm.includes('dentro')) return '#38BDF8';
   if (norm.startsWith('abaixo')) return '#F59E0B';
@@ -523,6 +525,179 @@ function BaseConfigDialog({
   );
 }
 
+function InglesConfigDialog({
+  open,
+  onClose,
+  franchiseId,
+  month,
+  year,
+  educators = [],
+  allItems = [],
+  franquiaConfig,
+  onSuccess,
+  showToast,
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [selectedEducators, setSelectedEducators] = useState([]);
+  const [selectedContracts, setSelectedContracts] = useState([]);
+  const [excludedContracts, setExcludedContracts] = useState([]);
+
+  useEffect(() => {
+    if (open) {
+      setError('');
+      setSelectedEducators(franquiaConfig?.educadoresIngles || []);
+      setSelectedContracts((franquiaConfig?.contratosIngles || []).map(Number));
+      setExcludedContracts((franquiaConfig?.contratosExcluidosIngles || []).map(Number));
+    }
+  }, [open, franquiaConfig]);
+
+  const toggleEducator = (ed) => {
+    setSelectedEducators((prev) =>
+      prev.includes(ed) ? prev.filter((item) => item !== ed) : [...prev, ed]
+    );
+  };
+
+  const toggleContract = (contrato) => {
+    const id = Number(contrato);
+    setSelectedContracts((prev) => {
+      const has = prev.includes(id);
+      if (has) {
+        setExcludedContracts((ex) => Array.from(new Set([...ex, id])));
+        return prev.filter((c) => c !== id);
+      }
+      setExcludedContracts((ex) => ex.filter((c) => c !== id));
+      return [...prev, id];
+    });
+  };
+
+  // Alunos ativos na Base que não saíram no Gestão de Pacotes (candidatos naturais a formações de Inglês)
+  const candidatosAusentes = useMemo(
+    () =>
+      allItems.filter(
+        (it) =>
+          it.pertenceBaseFixa &&
+          (it.ausenteGestaoPacotes || it.ehIngles) &&
+          !String(it.statusContrato || '').toLowerCase().includes('inativ')
+      ),
+    [allItems]
+  );
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      const updated = await api.configurarInglesPacotesAula({
+        codigoFranquia: Number(franchiseId || 1),
+        mes: month,
+        ano: year,
+        educadoresIngles: selectedEducators,
+        contratosIngles: selectedContracts,
+        contratosExcluidosIngles: excludedContracts,
+      });
+      showToast?.('Configuração de formações em Inglês salva! Pacotes recalculados com 100% (8/8).', 'success');
+      onSuccess(updated);
+      onClose();
+    } catch (err) {
+      setError(getErrorMessage(err, 'Não foi possível salvar a configuração de Inglês.'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onClose={saving ? undefined : onClose} maxWidth="sm" fullWidth>
+      <DialogTitle sx={{ fontWeight: 700 }}>
+        Formações em Inglês · Pacote 100% Automático
+      </DialogTitle>
+      <DialogContent dividers>
+        <Stack spacing={2.25}>
+          {error && <Alert severity="error">{error}</Alert>}
+          <Alert severity="info" icon={<TranslateIcon />}>
+            Pela regra do pacote, alunos da Base Fixa com <strong>formações em Inglês</strong> entram automaticamente com <strong>pacote 100% válido (8/8 aulas)</strong> na porcentagem final (mesmo sem aparecerem na listagem do Gestão de Pacotes).
+          </Alert>
+
+          <Box>
+            <Typography variant="subtitle2" fontWeight={700} gutterBottom>
+              1. Educadores dedicados a Inglês (toda a carteira da base entra como 100%):
+            </Typography>
+            <Stack spacing={0.5} sx={{ maxHeight: 180, overflowY: 'auto', pl: 0.5 }}>
+              {educators.map((ed) => (
+                <FormControlLabel
+                  key={ed}
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={selectedEducators.includes(ed)}
+                      onChange={() => toggleEducator(ed)}
+                    />
+                  }
+                  label={<Typography variant="body2">{ed}</Typography>}
+                />
+              ))}
+              {!educators.length && (
+                <Typography variant="caption" color="text.secondary">
+                  Carregue a base ou planilha para listar os educadores.
+                </Typography>
+              )}
+            </Stack>
+          </Box>
+
+          {candidatosAusentes.length > 0 && (
+            <Box>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 0.75 }}>
+                <Typography variant="subtitle2" fontWeight={700}>
+                  2. Contratos ativos na Base fora do Gestão de Pacotes ({candidatosAusentes.length}):
+                </Typography>
+                <Button
+                  size="small"
+                  onClick={() => {
+                    const ids = candidatosAusentes.map((c) => Number(c.contrato));
+                    setSelectedContracts((prev) => Array.from(new Set([...prev, ...ids])));
+                    setExcludedContracts((ex) => ex.filter((id) => !ids.includes(id)));
+                  }}>
+                  Marcar todos
+                </Button>
+              </Box>
+              <Stack spacing={0.5} sx={{ maxHeight: 220, overflowY: 'auto', p: 1, border: 1, borderColor: 'divider', borderRadius: 1 }}>
+                {candidatosAusentes.map((it) => {
+                  const byEducator = selectedEducators.includes(it.educador);
+                  const checked = byEducator || selectedContracts.includes(Number(it.contrato));
+                  return (
+                    <FormControlLabel
+                      key={it.contrato}
+                      control={
+                        <Checkbox
+                          size="small"
+                          checked={checked}
+                          disabled={byEducator}
+                          onChange={() => toggleContract(it.contrato)}
+                        />
+                      }
+                      label={
+                        <Typography variant="caption" sx={{ fontFamily: 'inherit' }}>
+                          <strong>{it.aluno}</strong> (#{it.contrato}) · {it.educador}
+                          {byEducator ? ' · via educador' : ''}
+                        </Typography>
+                      }
+                    />
+                  );
+                })}
+              </Stack>
+            </Box>
+          )}
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose} disabled={saving}>Cancelar</Button>
+        <Button variant="contained" onClick={handleSave} disabled={saving} startIcon={<TranslateIcon />}>
+          {saving ? 'Salvando…' : 'Salvar e Recalcular %'}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 function StudentDetailDrawer({ item, detailedLessons, monthName, year, canManage, onClose, onCreateReposicao }) {
   if (!item) return null;
 
@@ -704,6 +879,7 @@ export default function PacotesAula({
 
   // Modais e gavetas
   const [baseDialogOpen, setBaseDialogOpen] = useState(false);
+  const [inglesDialogOpen, setInglesDialogOpen] = useState(false);
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [reposicaoTarget, setReposicaoTarget] = useState(null);
   const gestaoFileRef = useRef(null);
@@ -836,6 +1012,7 @@ export default function PacotesAula({
     let zerados = 0;
     let mantidos = 0;
     let concluidosPacote = 0;
+    let ingles = 0;
     let novos = 0;
 
     for (const item of allItems) {
@@ -846,6 +1023,7 @@ export default function PacotesAula({
       if (!item.pertenceBaseFixa) continue;
 
       base += 1;
+      if (item.pacoteValidoIngles) ingles += 1;
       if (item.qtdAulaRealizada >= 8) concluidosPacote += 1;
       if (item.qtdAulaRealizada === 0) zerados += 1;
       if ((item.deltaRetencao || 0) > 0) retencao += 1;
@@ -868,6 +1046,7 @@ export default function PacotesAula({
       zerados,
       mantidos,
       concluidosPacote,
+      ingles,
       novos,
       educadores: (snapshot?.porEducador || []).length,
     };
@@ -879,6 +1058,7 @@ export default function PacotesAula({
     const filtered = allItems.filter((item) => {
       if (activeTab === 'base' && !item.pertenceBaseFixa) return false;
       if (activeTab === 'novos' && item.alunoNovo !== 'Sim') return false;
+      if (activeTab === 'ingles' && !item.pacoteValidoIngles) return false;
       if (activeTab === 'retencao' && (!item.pertenceBaseFixa || (item.deltaRetencao || 0) <= 0)) return false;
       if (activeTab === 'zerados' && (!item.pertenceBaseFixa || item.qtdAulaRealizada !== 0)) return false;
       if (activeTab === 'concluidos_pacote' && (!item.pertenceBaseFixa || item.qtdAulaRealizada < 8)) return false;
@@ -947,15 +1127,38 @@ export default function PacotesAula({
 
   const handleOpenReposicao = (item) => {
     const faltam = Math.max(0, 8 - (item.qtdAulaRealizada || 0));
+    const aulasPorDia = item.aulasPorDia || 2;
+    const faltasLiquidas = Math.max(0, (item.faltas || 0) - (item.reposicoes || 0));
     setSelectedStudent(null);
     setReposicaoTarget({
       nome: item.aluno,
       dia: inferDiaReposicao(item.diasAgendamento),
-      categoria: item.faltas > 0 ? 'FALTA' : 'COMPLEMENTAÇÃO',
+      categoria: faltasLiquidas > 0 ? 'FALTA' : 'COMPLEMENTAÇÃO',
       status: 'PENDENTE',
-      horarioDetalhe: item.educador ? `Educador: ${item.educador}` : '',
-      obs: `Pacote ${MONTHS[month - 1]}/${year} · Contrato #${item.contrato} · Atual: ${item.qtdAulaRealizada}/8 aulas (faltam ${faltam} p/ fechar pacote)`,
+      horarioDetalhe: `${item.educador ? `Educador: ${item.educador}` : ''} · Rotina: ${aulasPorDia} aula(s)/dia`.replace(/^ · /, ''),
+      obs: `Pacote ${MONTHS[month - 1]}/${year} · Contrato #${item.contrato} · Concluídas: ${item.qtdAulaRealizada}/8 (faltam ${faltam} aula(s))${faltasLiquidas > 0 ? ` · ${faltasLiquidas} falta(s) gerada(s) (1 por aula perdida)` : ''}`,
     });
+  };
+
+  const handleToggleStudentIngles = async (item) => {
+    try {
+      const updated = await api.configurarInglesPacotesAula({
+        codigoFranquia: Number(franchiseId || 1),
+        mes: month,
+        ano: year,
+        toggleContrato: Number(item.contrato),
+        ehIngles: !item.ehIngles,
+      });
+      setSnapshot(updated);
+      showToast?.(
+        !item.ehIngles
+          ? `${item.aluno} marcado como Formação Inglês (Pacote 100% válido)!`
+          : `${item.aluno} removido da regra automática de Inglês.`,
+        'success'
+      );
+    } catch (err) {
+      showToast?.(getErrorMessage(err, 'Erro ao atualizar status de Inglês.'), 'error');
+    }
   };
 
   const paginatedRows = useMemo(
@@ -1015,6 +1218,16 @@ export default function PacotesAula({
               onClick={() => setBaseDialogOpen(true)}>
               {resumo.baseTravada ? 'Base do Dia 1º (Travada)' : '1º · Travar Base ("ativ")'}
             </Button>
+            <Tooltip title="Configurar Educadores ou Contratos de Inglês (entram automaticamente como pacote 100% válido na porcentagem final)">
+              <Button
+                variant="outlined"
+                size="small"
+                color={(resumo.totalAusentesGestaoSemIngles || 0) > 0 ? 'warning' : 'primary'}
+                startIcon={<TranslateIcon />}
+                onClick={() => setInglesDialogOpen(true)}>
+                Inglês 100% ({resumo.totalInglesBase ?? 0})
+              </Button>
+            </Tooltip>
             <Tooltip title="Consulta status dos contratos, telefones e faltas na API MoveEdu (preserva as Aulas Concluídas caso já tenham sido importadas do Gestão de Pacotes)">
               <Button
                 variant="outlined"
@@ -1174,6 +1387,25 @@ export default function PacotesAula({
                     />
                   </Tooltip>
                 )}
+                {(resumo.totalInglesBase ?? 0) > 0 && (
+                  <Tooltip title="Alunos de Inglês na Base Fixa já contam automaticamente com pacote 100% válido (8/8) na porcentagem final.">
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      color="success"
+                      icon={<TranslateIcon sx={{ fontSize: '14px !important' }} />}
+                      label={`Inglês 100% válidos: ${resumo.totalInglesBase}`}
+                    />
+                  </Tooltip>
+                )}
+                {(resumo.totalAusentesGestaoSemIngles ?? 0) > 0 && canManage && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    onClick={() => setInglesDialogOpen(true)}
+                    label={`${resumo.totalAusentesGestaoSemIngles} ativo(s) fora do Gestão de Pacotes · Clique se forem Inglês`}
+                  />
+                )}
                 {(resumo.totalAlunosNovos ?? 0) > 0 && (
                   <Tooltip title="Matriculados dentro deste mês — ficam fora da contagem da Base atual e entram no próximo mês.">
                     <Chip
@@ -1290,6 +1522,12 @@ export default function PacotesAula({
                 <Tab value="mantidos" label={`Concluídos/Cancelados na Base (${tabCounts.mantidos})`} />
                 <Tab value="concluidos_pacote" label={`Pacote 100% · 8/8 (${tabCounts.concluidosPacote})`} />
                 <Tab
+                  value="ingles"
+                  icon={<TranslateIcon sx={{ fontSize: 16 }} />}
+                  iconPosition="start"
+                  label={`Formações Inglês (${tabCounts.ingles})`}
+                />
+                <Tab
                   value="novos"
                   icon={<PersonAddAlt1Icon sx={{ fontSize: 17 }} />}
                   iconPosition="start"
@@ -1313,7 +1551,13 @@ export default function PacotesAula({
 
             {activeTab === 'retencao' && (
               <Alert severity="warning" sx={{ borderRadius: 0 }}>
-                <strong>Diferença entre Presença e Aula Concluída (Gestão de Pacotes):</strong> Estes alunos tiveram mais <strong>Presenças em sala</strong> do que <strong>Aulas Concluídas</strong> no Gestão de Pacotes ({resumo.totalAulasRetidasBase || 0} aula(s) retidas na base). Destravar essas conclusões sobe diretamente a % do pacote!
+                <strong>Compareceu no seu dia mas não concluiu as 2 aulas:</strong> Quando o aluno vai à unidade no seu dia, o correto é concluir as <strong>2 aulas</strong> (salvo perfil de 1 aula/dia ou 3+ agendamentos). Estes alunos tiveram mais presenças lançadas do que aulas concluídas ({resumo.totalAulasRetidasBase || 0} aula(s) não concluídas em sala).
+              </Alert>
+            )}
+
+            {activeTab === 'ingles' && (
+              <Alert severity="success" sx={{ borderRadius: 0 }}>
+                <strong>Regra de Inglês:</strong> Alunos da Base Fixa com formações em Inglês entram automaticamente como <strong>pacote 100% válido (8/8 aulas)</strong> na porcentagem final do mês.
               </Alert>
             )}
 
@@ -1476,7 +1720,18 @@ export default function PacotesAula({
                               </Typography>
                             </TableCell>
                             <TableCell>
-                              <MovimentacaoBadge code={item.movimentacaoMes} />
+                              <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                                <MovimentacaoBadge code={item.movimentacaoMes} />
+                                {item.pacoteValidoIngles && (
+                                  <Chip
+                                    size="small"
+                                    icon={<TranslateIcon sx={{ fontSize: '13px !important' }} />}
+                                    label="Inglês · 100%"
+                                    color="success"
+                                    sx={{ height: 22 }}
+                                  />
+                                )}
+                              </Stack>
                             </TableCell>
                             <TableCell>
                               <Typography variant="body2" noWrap sx={{ maxWidth: 180 }}>
@@ -1523,14 +1778,14 @@ export default function PacotesAula({
                             <TableCell sx={{ whiteSpace: 'nowrap' }}>
                               <Stack direction="row" spacing={0.75} alignItems="center">
                                 <Typography variant="body2">
-                                  {item.presencas}P / <Box component="span" sx={{ color: item.faltas > 0 ? 'error.main' : 'inherit', fontWeight: item.faltas > 0 ? 700 : 400 }}>{item.faltas}F</Box>
+                                  {item.presencas}P / <Tooltip title={item.faltas > 0 ? `${item.faltas} falta(s) gerada(s) (1 falta para cada aula perdida)` : 'Sem faltas'}><Box component="span" sx={{ color: item.faltas > 0 ? 'error.main' : 'inherit', fontWeight: item.faltas > 0 ? 700 : 400 }}>{item.faltas}F</Box></Tooltip>
                                   {item.reposicoes > 0 ? ` / ${item.reposicoes}R` : ''}
                                 </Typography>
                                 {(item.deltaRetencao || 0) > 0 && (
-                                  <Tooltip title={`Teve ${item.presencas} presença(s), mas concluiu apenas ${item.qtdAulaRealizadaTotal ?? item.qtdAulaRealizada} aula(s) no Gestão de Pacotes.`}>
+                                  <Tooltip title={`Foi no seu dia (${item.presencas}P), onde o correto é concluir ${item.aulasPorDia || 2} aula(s)/ida, mas concluiu apenas ${item.qtdAulaRealizadaTotal ?? item.qtdAulaRealizada} aula(s).`}>
                                     <Chip
                                       size="small"
-                                      label={`Retenção -${item.deltaRetencao}`}
+                                      label={`Sem concluir -${item.deltaRetencao}`}
                                       sx={{
                                         height: 19,
                                         bgcolor: 'rgba(168, 85, 247, 0.14)',
@@ -1545,15 +1800,24 @@ export default function PacotesAula({
                                 {item.porcentagemPresenca}% presença
                               </Typography>
                             </TableCell>
-                            <TableCell sx={{ maxWidth: 175 }}>
+                            <TableCell sx={{ maxWidth: 195 }}>
                               <Typography variant="caption" sx={{ display: 'block', fontFamily: 'inherit' }} noWrap>
-                                {item.diasAgendamento || 'Sem agendamento'}
+                                {item.diasAgendamento || (item.pacoteValidoIngles ? 'Turma Inglês' : 'Sem agendamento')}
                               </Typography>
-                              {item.horasAgendamento && (
-                                <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
-                                  {item.horasAgendamento}
-                                </Typography>
-                              )}
+                              <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" sx={{ mt: 0.25 }}>
+                                <Chip
+                                  size="small"
+                                  variant="outlined"
+                                  color={item.tipoRotina === 'MAIS_AGENDAMENTOS' ? 'info' : item.tipoRotina === 'UMA_AULA_POR_DIA' ? 'warning' : 'default'}
+                                  label={item.labelRotina || '2 aulas/dia'}
+                                  sx={{ height: 18, fontSize: '0.62rem' }}
+                                />
+                                {!item.pacoteValidoIngles && (item.idasRestantesPacote || 0) > 0 && (
+                                  <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.65rem' }}>
+                                    · faltam ~{item.idasRestantesPacote} ida(s)
+                                  </Typography>
+                                )}
+                              </Stack>
                             </TableCell>
                             <TableCell>
                               <Chip
@@ -1582,7 +1846,17 @@ export default function PacotesAula({
                                     </IconButton>
                                   </Tooltip>
                                 )}
-                                {canManage && (
+                                {canManage && item.pertenceBaseFixa && (
+                                  <Tooltip title={item.ehIngles ? 'Remover marcação de Formação Inglês' : 'Marcar como Formação Inglês (Pacote 100% válido)'}>
+                                    <IconButton
+                                      size="small"
+                                      color={item.ehIngles ? 'success' : 'default'}
+                                      onClick={() => handleToggleStudentIngles(item)}>
+                                      <TranslateIcon fontSize="small" />
+                                    </IconButton>
+                                  </Tooltip>
+                                )}
+                                {canManage && !item.pacoteValidoIngles && (
                                   <Tooltip title="Criar Reposição para fechar pacote">
                                     <IconButton
                                       size="small"
@@ -1645,6 +1919,20 @@ export default function PacotesAula({
         year={year}
         baseMensal={baseMensal}
         hasSnapshot={Boolean(snapshot?.pacotesCompilado?.length)}
+        onSuccess={(updatedSnapshot) => setSnapshot(updatedSnapshot)}
+        showToast={showToast}
+      />
+
+      {/* Modal de Formações em Inglês */}
+      <InglesConfigDialog
+        open={inglesDialogOpen}
+        onClose={() => setInglesDialogOpen(false)}
+        franchiseId={franchiseId}
+        month={month}
+        year={year}
+        educators={snapshot?.educadoresDisponiveis || []}
+        allItems={allItems}
+        franquiaConfig={snapshot?.franquiaConfig}
         onSuccess={(updatedSnapshot) => setSnapshot(updatedSnapshot)}
         showToast={showToast}
       />
