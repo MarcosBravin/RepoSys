@@ -25,12 +25,17 @@ const {
   getFaltaById,
   getRefreshToken,
   getPacoteAulaSnapshot,
+  getDashboardPacoteSnapshot,
+  listSavedMoveEduFranchises,
+  getPacoteBaseMensal,
   getRecentActivity,
   getReposicaoById,
   saveRefreshToken,
   saveMoveEduFranchises,
   saveMoveEduFaltasSnapshot,
   savePacoteAulaSnapshot,
+  savePacoteBaseMensal,
+  updatePacoteBaseOverride,
   getUserByEmail,
   getUserById,
   getNoteById,
@@ -49,7 +54,14 @@ const {
   updateReposicao,
   updateUser,
 } = require('./db');
-const { loginMoveEdu, syncPackageSnapshot } = require('./moveedu');
+const {
+  REGRAS_BASE_VERSAO,
+  loginMoveEdu,
+  syncPackageSnapshot,
+  diagnoseContractLessons,
+  filtrarContratosElegiveisBase,
+  normalizeSnapshotForRead,
+} = require('./moveedu');
 
 const multer = require('multer');
 const XLSX = require('xlsx');
@@ -305,6 +317,9 @@ app.post('/api/auth/moveedu/login', asyncHandler(async (req, res) => {
 
   await saveMoveEduFranchises(user.id, session.franchises);
   moveEduSessions.set(Number(user.id), session);
+  setImmediate(() => {
+    verificarFotoAutomaticaDia1();
+  });
 
   const safeUser = sanitizeUser(user);
   const token = signToken(safeUser);
@@ -322,8 +337,157 @@ app.get('/api/auth/me', authRequired, (req, res) => {
 
 app.get('/api/pacotes-aula/franquias', authRequired, asyncHandler(async (req, res) => {
   const user = await getUserById(req.user.id);
-  res.json(Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises : []);
+  const userFranchises = Array.isArray(user?.moveedu_franchises) ? user.moveedu_franchises : [];
+  if (userFranchises.length > 0) {
+    return res.json(userFranchises);
+  }
+  if (req.user.role === 'admin') {
+    return res.json(await listSavedMoveEduFranchises());
+  }
+  res.json([]);
 }));
+
+async function consolidarBaseMensalPosSync(codigoFranquia, mes, ano, synchronized, existingBase, userId = null) {
+  const dadosMarco = synchronized?.dadosMarcoAtual || {};
+  const now = new Date();
+  const ehMesCorrente = Number(mes) === now.getMonth() + 1 && Number(ano) === now.getFullYear();
+  const ehDia1 = ehMesCorrente && now.getDate() === 1;
+  const nowIso = now.toISOString();
+
+  const compiledMap = new Map();
+  for (const item of synchronized?.pacotesCompilado || []) {
+    const key = String(item.contrato || item.contratoCurso || '');
+    if (!key) continue;
+    if (!compiledMap.has(key)) compiledMap.set(key, []);
+    compiledMap.get(key).push(item);
+  }
+
+  let finalBase = existingBase;
+
+  if (!existingBase || !existingBase.travada) {
+    const veioDePrevia = existingBase?.origem === 'PREVIA_FIM_MES_ANTERIOR';
+    const usarMarcoCapturado = veioDePrevia || ehDia1;
+
+    const marcoFormacoes = veioDePrevia && Object.keys(existingBase?.marco_aulas_formacoes || {}).length > 0
+      ? { ...(dadosMarco.marcoAulasFormacoes || {}), ...(existingBase.marco_aulas_formacoes || {}) }
+      : (usarMarcoCapturado ? (dadosMarco.marcoAulasFormacoes || {}) : (existingBase?.marco_aulas_formacoes || {}));
+
+    const marcoMaterias = veioDePrevia && Object.keys(existingBase?.marco_aulas_materias || {}).length > 0
+      ? { ...(dadosMarco.marcoAulasMaterias || {}), ...(existingBase.marco_aulas_materias || {}) }
+      : (usarMarcoCapturado ? (dadosMarco.marcoAulasMaterias || {}) : (existingBase?.marco_aulas_materias || {}));
+
+    const contratosPreviaElegiveis = veioDePrevia && Array.isArray(existingBase?.contratos) && existingBase.contratos.length > 0
+      ? filtrarContratosElegiveisBase(existingBase.contratos, compiledMap)
+      : null;
+
+    const contratosBaseFinal = contratosPreviaElegiveis && ehDia1
+      ? contratosPreviaElegiveis
+      : (Array.isArray(dadosMarco.contratosVeteranosAti) ? dadosMarco.contratosVeteranosAti : []);
+
+    const totalCalculado = contratosPreviaElegiveis && ehDia1
+      ? contratosPreviaElegiveis.length
+      : Number(dadosMarco.totalVeteranosAti || synchronized?.resumo?.totalContratosVeteranos || 0);
+
+    finalBase = await savePacoteBaseMensal({
+      codigo_franquia: Number(codigoFranquia),
+      mes: Number(mes),
+      ano: Number(ano),
+      travada: true,
+      regras_versao: REGRAS_BASE_VERSAO,
+      origem: veioDePrevia
+        ? 'FOTO_DIA_1_PREVIA'
+        : (ehDia1 ? 'FOTO_DIA_1_API' : 'AUTO_PRIMEIRA_SYNC'),
+      qtd_manual_override: existingBase?.qtd_manual_override ?? null,
+      total_base: totalCalculado,
+      total_ativos_inicio: contratosBaseFinal.filter((c) => c.status === 'Ativo').length,
+      total_inativos_inicio: contratosBaseFinal.filter((c) => c.status !== 'Ativo').length,
+      contratos: contratosBaseFinal,
+      marco_aulas_formacoes: marcoFormacoes,
+      marco_aulas_materias: marcoMaterias,
+      fechada_em: nowIso,
+      fechada_por: userId,
+    });
+  } else if (
+    existingBase.regras_versao !== REGRAS_BASE_VERSAO &&
+    Array.isArray(existingBase.contratos) &&
+    existingBase.contratos.length > 0
+  ) {
+    const contratosSaneados = filtrarContratosElegiveisBase(existingBase.contratos, compiledMap);
+    const temOverrideManual = Number(existingBase.qtd_manual_override) > 0;
+    finalBase = await savePacoteBaseMensal({
+      ...existingBase,
+      regras_versao: REGRAS_BASE_VERSAO,
+      origem: temOverrideManual
+        ? 'QUANTIDADE_MANUAL'
+        : (existingBase.origem === 'QUANTIDADE_MANUAL' ? 'AUTO_PRIMEIRA_SYNC' : existingBase.origem),
+      total_base: contratosSaneados.length,
+      total_ativos_inicio: contratosSaneados.filter((c) => c.status === 'Ativo').length,
+      total_inativos_inicio: contratosSaneados.filter((c) => c.status !== 'Ativo').length,
+      contratos: contratosSaneados,
+    });
+  }
+
+  // Atualiza continuamente a prévia da base e do marco de aulas do próximo mês (destravada até virar o dia 1º)
+  if (ehMesCorrente && Number(dadosMarco.totalTodosAtiHoje) > 0) {
+    const proxMes = Number(mes) === 12 ? 1 : Number(mes) + 1;
+    const proxAno = Number(mes) === 12 ? Number(ano) + 1 : Number(ano);
+    const proxBase = await getPacoteBaseMensal(codigoFranquia, proxMes, proxAno);
+    if (!proxBase || !proxBase.travada) {
+      await savePacoteBaseMensal({
+        codigo_franquia: Number(codigoFranquia),
+        mes: proxMes,
+        ano: proxAno,
+        travada: false,
+        regras_versao: REGRAS_BASE_VERSAO,
+        origem: 'PREVIA_FIM_MES_ANTERIOR',
+        qtd_manual_override: proxBase?.qtd_manual_override ?? null,
+        total_base: Number(dadosMarco.totalTodosAtiHoje),
+        total_ativos_inicio: Number(dadosMarco.totalAtivosHoje || 0),
+        total_inativos_inicio: Number(dadosMarco.totalInativosHoje || 0),
+        contratos: Array.isArray(dadosMarco.contratosTodosAtiHoje) ? dadosMarco.contratosTodosAtiHoje : [],
+        marco_aulas_formacoes: dadosMarco.marcoAulasFormacoes || {},
+        marco_aulas_materias: dadosMarco.marcoAulasMaterias || {},
+        fechada_em: null,
+        fechada_por: userId,
+      });
+    }
+  }
+
+  return finalBase;
+}
+
+async function executarSincronizacaoPacotes(session, codigoFranquia, mes, ano, userId = null) {
+  const [previousSnapshot, existingBase] = await Promise.all([
+    getPacoteAulaSnapshot(codigoFranquia, mes, ano),
+    getPacoteBaseMensal(codigoFranquia, mes, ano),
+  ]);
+
+  const synchronized = await syncPackageSnapshot(session, codigoFranquia, mes, ano, {
+    previousSnapshot,
+    baseMensal: existingBase,
+  });
+
+  const finalBase = await consolidarBaseMensalPosSync(
+    codigoFranquia,
+    mes,
+    ano,
+    synchronized,
+    existingBase,
+    userId
+  );
+
+  const moveEduFaltas = synchronized.faltasMoveEdu || [];
+  const rawSnapshot = { ...synchronized };
+  delete rawSnapshot.faltasMoveEdu;
+  delete rawSnapshot.dadosMarcoAtual;
+
+  const normalizedSnapshot = normalizeSnapshotForRead(rawSnapshot, finalBase);
+  await saveMoveEduFaltasSnapshot(codigoFranquia, moveEduFaltas, normalizedSnapshot.ultimaSincronizacaoEm, mes, ano);
+  await savePacoteAulaSnapshot(normalizedSnapshot);
+  io.emit('falta:updated', { origem: 'MOVEEDU', codigoFranquia, total: moveEduFaltas.length });
+
+  return normalizedSnapshot;
+}
 
 app.get('/api/pacotes-aula', authRequired, asyncHandler(async (req, res) => {
   const codigoFranquia = Number(req.query.codigoFranquia);
@@ -337,9 +501,86 @@ app.get('/api/pacotes-aula', authRequired, asyncHandler(async (req, res) => {
   if (allowed.length ? !allowed.includes(codigoFranquia) : req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Sem acesso a esta franquia.' });
   }
-  const snapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+
+  let [snapshot, baseMensal] = await Promise.all([
+    getPacoteAulaSnapshot(codigoFranquia, mes, ano),
+    getPacoteBaseMensal(codigoFranquia, mes, ano),
+  ]);
+
+  // Se o mês já iniciou e havia uma prévia destravada do fim do mês anterior, trava automaticamente no 1º acesso
+  const now = new Date();
+  const periodoJaIniciado = ano < now.getFullYear() || (ano === now.getFullYear() && mes <= now.getMonth() + 1);
+  if (baseMensal && !baseMensal.travada && baseMensal.origem === 'PREVIA_FIM_MES_ANTERIOR' && periodoJaIniciado) {
+    baseMensal = await savePacoteBaseMensal({
+      ...baseMensal,
+      travada: true,
+      origem: 'FOTO_DIA_1_PREVIA',
+      fechada_em: now.toISOString(),
+    });
+  }
+
   if (!snapshot) return res.json(null);
-  res.json(snapshot);
+  res.json(normalizeSnapshotForRead(snapshot, baseMensal));
+}));
+
+app.get('/api/pacotes-aula/diagnostico-contrato', authRequired, requireRoles('admin'), asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.query.codigoFranquia);
+  const codigoContrato = Number(req.query.codigoContrato);
+  const mes = Number(req.query.mes);
+  const ano = Number(req.query.ano);
+  if (
+    !Number.isInteger(codigoFranquia) || codigoFranquia <= 0 ||
+    !Number.isInteger(codigoContrato) || codigoContrato <= 0 ||
+    !Number.isInteger(mes) || mes < 1 || mes > 12 ||
+    !Number.isInteger(ano) || ano < 2000 || ano > 2100
+  ) {
+    return res.status(400).json({ error: 'Informe franquia, contrato, mês e ano válidos.' });
+  }
+  const session = moveEduSessions.get(Number(req.user.id));
+  if (!session) {
+    return res.status(409).json({ error: 'A sessão MoveEdu expirou. Entre novamente com seu usuário MoveEdu.' });
+  }
+  const diagnostico = await diagnoseContractLessons(session, codigoFranquia, codigoContrato, mes, ano);
+  res.json(diagnostico);
+}));
+
+app.put('/api/pacotes-aula/base-mensal', authRequired, requireRoles('admin'), asyncHandler(async (req, res) => {
+  const codigoFranquia = Number(req.body.codigoFranquia);
+  const mes = Number(req.body.mes);
+  const ano = Number(req.body.ano);
+  const rawOverride = req.body.qtdBaseFixa;
+
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    return res.status(400).json({ error: 'Informe franquia, mês e ano válidos.' });
+  }
+  if (rawOverride !== null && rawOverride !== undefined && rawOverride !== '') {
+    const parsed = Number(rawOverride);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10000) {
+      return res.status(400).json({ error: 'Informe uma base mensal válida (entre 1 e 10000) ou deixe em branco para usar o valor automático.' });
+    }
+  }
+
+  const updatedBase = await updatePacoteBaseOverride(codigoFranquia, mes, ano, rawOverride, req.user.id);
+  const existingSnapshot = await getPacoteAulaSnapshot(codigoFranquia, mes, ano);
+  let normalized = null;
+
+  if (existingSnapshot) {
+    normalized = normalizeSnapshotForRead(existingSnapshot, updatedBase);
+    await savePacoteAulaSnapshot(normalized);
+  }
+
+  const activity = await addActivity(
+    'PACOTE_BASE_UPDATE',
+    `Base fixa do pacote (${mes}/${ano}) ajustada na franquia ${codigoFranquia}: ${updatedBase.qtd_manual_override ?? updatedBase.total_base} contratos`,
+    { codigoFranquia, mes, ano, qtdBaseFixa: updatedBase.qtd_manual_override ?? updatedBase.total_base },
+    req.user.id
+  );
+  io.emit('activity', activity);
+
+  res.json({
+    baseMensal: updatedBase,
+    snapshot: normalized,
+  });
 }));
 
 app.post('/api/pacotes-aula/atualizar', authRequired, requireRoles('admin'), asyncHandler(async (req, res) => {
@@ -352,15 +593,15 @@ app.post('/api/pacotes-aula/atualizar', authRequired, requireRoles('admin'), asy
   const session = moveEduSessions.get(Number(req.user.id));
   if (!session) return res.status(409).json({ error: 'A sessão MoveEdu expirou. Entre novamente com seu usuário MoveEdu para atualizar.' });
 
-  const synchronized = await syncPackageSnapshot(session, codigoFranquia, mes, ano);
-  const moveEduFaltas = synchronized.faltasMoveEdu || [];
-  const snapshot = { ...synchronized };
-  delete snapshot.faltasMoveEdu;
-  await saveMoveEduFaltasSnapshot(codigoFranquia, moveEduFaltas, snapshot.ultimaSincronizacaoEm, mes, ano);
-  await savePacoteAulaSnapshot(snapshot);
-  io.emit('falta:updated', { origem: 'MOVEEDU', codigoFranquia, total: moveEduFaltas.length });
+  const snapshot = await executarSincronizacaoPacotes(session, codigoFranquia, mes, ano, req.user.id);
   const activity = await addActivity('MOVEEDU_SYNC', `Pacotes de aula atualizados para a franquia ${codigoFranquia}`, {
-    codigoFranquia, mes, ano, totalFormacoes: snapshot.resumo.totalFormacoes,
+    codigoFranquia,
+    mes,
+    ano,
+    totalFormacoes: snapshot.resumo.totalFormacoes,
+    totalBaseFixa: snapshot.resumo.totalBaseFixa,
+    percentualPacoteOficial: snapshot.resumo.percentualPacoteOficial,
+    origemContagemAulas: snapshot.origemContagemAulas,
   }, req.user.id);
   io.emit('activity', activity);
   res.json(snapshot);
@@ -811,8 +1052,169 @@ app.delete('/api/reposicoes/:id', authRequired, requireRoles('admin'), asyncHand
   res.json({ success: true });
 }));
 
-app.get('/api/stats', authRequired, asyncHandler(async (_req, res) => {
-  res.json(await computeStats());
+function buildDashboardPacotesSummary(normalizedSnapshot) {
+  if (!normalizedSnapshot || !Array.isArray(normalizedSnapshot.pacotesCompilado)) return null;
+
+  const r = normalizedSnapshot.resumo || {};
+  const dbacadMap = r.indicadoresEducadoresDBAcad || {};
+  const edMap = new Map();
+
+  for (const item of normalizedSnapshot.pacotesCompilado) {
+    const ed = item.educador || 'Sem educador';
+    if (!edMap.has(ed)) {
+      edMap.set(ed, { educador: ed, contratos: new Map() });
+    }
+    const acc = edMap.get(ed);
+    const cKey = String(item.contrato || item.contratoCurso);
+    if (!acc.contratos.has(cKey)) acc.contratos.set(cKey, []);
+    acc.contratos.get(cKey).push(item);
+  }
+
+  const porEducador = Array.from(edMap.values())
+    .map((ed) => {
+      let totalBase = 0;
+      let emDia = 0;
+      let descontados = 0;
+      let novos = 0;
+      let atrasados = 0;
+      let inativos = 0;
+
+      for (const items of ed.contratos.values()) {
+        const eligibleItems = items.filter((i) => !i.ehDescontadoBase);
+        if (eligibleItems.length === 0) {
+          if (items.some((i) => i.alunoNovo === 'Sim') && !items.some((i) => i.ehRenovacaoFutura)) {
+            novos += 1;
+          } else {
+            descontados += 1;
+          }
+          continue;
+        }
+        if (eligibleItems.some((i) => i.alunoNovo === 'Sim')) {
+          novos += 1;
+          continue;
+        }
+
+        totalBase += 1;
+        if (eligibleItems.every((i) => i.ehInativo)) {
+          inativos += 1;
+        } else if (eligibleItems.filter((i) => !i.ehInativo).every((i) => i.emDiaPacote)) {
+          emDia += 1;
+        } else {
+          atrasados += 1;
+        }
+      }
+
+      const percentualPacote = totalBase > 0
+        ? Math.round(((emDia / totalBase) * 100 + Number.EPSILON) * 100) / 100
+        : 0;
+      const dbacad = dbacadMap[ed.educador] || null;
+
+      return {
+        educador: ed.educador,
+        totalBase,
+        emDia,
+        ingles: 0,
+        descontados,
+        atrasados,
+        inativos,
+        novos,
+        percentualPacote,
+        dbacad8Mais: dbacad ? dbacad.totalOitoOuMais : null,
+      };
+    })
+    .filter((ed) => ed.totalBase > 0)
+    .sort((a, b) => b.totalBase - a.totalBase || b.percentualPacote - a.percentualPacote);
+
+  const alunosAtencaoTop = normalizedSnapshot.pacotesCompilado
+    .filter((it) => !it.foraDaBase && !it.ehInativo && !it.emDiaPacote)
+    .sort(
+      (a, b) =>
+        (a.qtdAulaRealizada ?? 0) - (b.qtdAulaRealizada ?? 0) ||
+        (b.faltas ?? 0) - (a.faltas ?? 0) ||
+        (b.deltaRetencao ?? 0) - (a.deltaRetencao ?? 0)
+    )
+    .slice(0, 6)
+    .map((it) => ({
+      contrato: it.contrato,
+      aluno: it.aluno,
+      educador: it.educador,
+      qtdAulaRealizada: it.qtdAulaRealizada ?? 0,
+      qtdAulaPrevistaPacote: it.qtdAulaPrevistaPacote || 8,
+      percentualPacote: it.percentualPacote ?? 0,
+      faltas: it.faltas ?? 0,
+      presencas: it.presencas ?? 0,
+      deltaRetencao: it.deltaRetencao ?? 0,
+      estimativaConclusaoAulas: it.estimativaConclusaoAulas || '',
+    }));
+
+  return {
+    codigoFranquia: normalizedSnapshot.codigoFranquia,
+    nomeFranquia: normalizedSnapshot.nomeFranquia,
+    mes: normalizedSnapshot.mes,
+    ano: normalizedSnapshot.ano,
+    numeroSemanaConsiderada: normalizedSnapshot.numeroSemanaConsiderada || 4,
+    qtdAulaDisponivelPadrao: normalizedSnapshot.qtdAulaDisponivelPadrao || 8,
+    ultimaSincronizacaoEm: normalizedSnapshot.ultimaSincronizacaoEm,
+    origemContagemAulas: normalizedSnapshot.origemContagemAulas,
+    resumo: {
+      totalBaseFixa: r.totalBaseFixa ?? 0,
+      baseTravada: Boolean(r.baseTravada || normalizedSnapshot.baseMensalInfo?.travada),
+      percentualPacoteOficial: r.percentualPacoteOficial ?? r.mediaPercentualPacote ?? 0,
+      totalEmDiaNaBase: r.totalEmDiaNaBase ?? 0,
+      totalDinamicaVeteranosEmDia: r.totalDinamicaVeteranosEmDia ?? 0,
+      totalInglesVeteranos: 0,
+      totalInglesDescontados: r.totalInglesDescontados ?? 0,
+      totalRoboticaDescontados: r.totalRoboticaDescontados ?? 0,
+      totalRenovacaoFuturaDescontados: r.totalRenovacaoFuturaDescontados ?? 0,
+      totalDescontadosVeteranos: r.totalDescontadosVeteranos ?? 0,
+      totalInativosVeteranos: r.totalInativosVeteranos ?? 0,
+      totalVeteranosAtrasadosAtivos: r.totalVeteranosAtrasadosAtivos ?? 0,
+      totalVeteranosAtrasados: r.totalVeteranosAtrasados ?? 0,
+      totalAlunosNovos: r.totalAlunosNovos ?? 0,
+      totalRetencaoSala: r.totalRetencaoSala ?? 0,
+      mediaPercentualPresenca: r.mediaPercentualPresenca ?? 0,
+    },
+    porEducador,
+    alunosAtencaoTop,
+  };
+}
+
+app.get('/api/stats', authRequired, asyncHandler(async (req, res) => {
+  const now = new Date();
+  const mesAtual = now.getMonth() + 1;
+  const anoAtual = now.getFullYear();
+
+  const user = await getUserById(req.user.id);
+  const allowedFranchiseIds = Array.isArray(user?.moveedu_franchises) && user.moveedu_franchises.length > 0
+    ? user.moveedu_franchises.map((item) => Number(item.codigoFranquia))
+    : (req.user.role === 'admin' ? null : []);
+
+  const [baseStats, pacoteCtx, faltasMes] = await Promise.all([
+    computeStats(),
+    getDashboardPacoteSnapshot(allowedFranchiseIds, mesAtual, anoAtual),
+    listFaltas({ mes: mesAtual, ano: anoAtual }, allowedFranchiseIds),
+  ]);
+
+  let pacotesMes = null;
+  if (pacoteCtx?.snapshot) {
+    const normalized = normalizeSnapshotForRead(pacoteCtx.snapshot, pacoteCtx.baseMensal);
+    pacotesMes = buildDashboardPacotesSummary(normalized);
+  }
+
+  const faltasResumo = {
+    mes: mesAtual,
+    ano: anoAtual,
+    totalMes: faltasMes.length,
+    abertas: faltasMes.filter((f) => f.status === 'ABERTA').length,
+    reposicaoCriada: faltasMes.filter((f) => f.status === 'REPOSICAO_CRIADA').length,
+    justificadas: faltasMes.filter((f) => f.status === 'JUSTIFICADA').length,
+  };
+
+  res.json({
+    ...baseStats,
+    pacotesMes,
+    faltasResumo,
+  });
 }));
 
 app.get('/api/activity', authRequired, asyncHandler(async (_req, res) => {
@@ -1188,6 +1590,43 @@ app.use((error, _req, res, _next) => {
   res.status(500).json({ error: 'Erro interno do servidor' });
 });
 
+let fotoDia1EmExecucao = false;
+
+async function verificarFotoAutomaticaDia1() {
+  if (fotoDia1EmExecucao) return;
+  fotoDia1EmExecucao = true;
+  try {
+    const now = new Date();
+    const mesAtual = now.getMonth() + 1;
+    const anoAtual = now.getFullYear();
+    const franquiasVisitadas = new Set();
+
+    for (const [userId, session] of moveEduSessions.entries()) {
+      for (const franchise of session?.franchises || []) {
+        const codigoFranquia = Number(franchise.codigoFranquia || 0);
+        if (!codigoFranquia || franquiasVisitadas.has(codigoFranquia)) continue;
+        franquiasVisitadas.add(codigoFranquia);
+
+        const existingBase = await getPacoteBaseMensal(codigoFranquia, mesAtual, anoAtual);
+        if (!existingBase || !existingBase.travada) {
+          const snapshot = await executarSincronizacaoPacotes(session, codigoFranquia, mesAtual, anoAtual, userId);
+          const activity = await addActivity(
+            'MOVEEDU_AUTO_DIA1',
+            `Foto automática da base mensal (${mesAtual}/${anoAtual}) registrada para a franquia ${codigoFranquia}: ${snapshot.resumo.totalBaseFixa} contratos`,
+            { codigoFranquia, mes: mesAtual, ano: anoAtual, totalBaseFixa: snapshot.resumo.totalBaseFixa },
+            userId
+          );
+          io.emit('activity', activity);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Aviso no agendador automático da foto do dia 1º:', err.message);
+  } finally {
+    fotoDia1EmExecucao = false;
+  }
+}
+
 async function start() {
   await initializeDatabase();
 
@@ -1201,6 +1640,13 @@ async function start() {
     console.log(`Admin configurado: ${getConfiguredAdminSummary()}`);
     const activity = await addActivity('SYSTEM', 'Servidor iniciado');
     io.emit('activity', activity);
+
+    setTimeout(() => {
+      verificarFotoAutomaticaDia1();
+    }, 15000).unref();
+    setInterval(() => {
+      verificarFotoAutomaticaDia1();
+    }, 30 * 60 * 1000).unref();
   });
 }
 

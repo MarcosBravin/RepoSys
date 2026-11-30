@@ -157,6 +157,9 @@ export default function App() {
 
     socket.on('activity', (entry) => {
       setActivityFeed((prev) => [entry, ...prev].slice(0, 50));
+      if (['MOVEEDU_SYNC', 'PACOTE_BASE_UPDATE', 'MOVEEDU_AUTO_DIA1'].includes(entry?.type)) {
+        api.getStats().then(setStats).catch(() => {});
+      }
     });
 
     const refreshStats = () => {
@@ -181,14 +184,17 @@ export default function App() {
 
     socket.on('falta:created', (data) => {
       setFaltasRealtimeEvent({ type: 'created', data, at: Date.now() });
+      refreshStats();
     });
 
     socket.on('falta:updated', (data) => {
       setFaltasRealtimeEvent({ type: 'updated', data, at: Date.now() });
+      refreshStats();
     });
 
     socket.on('falta:deleted', (data) => {
       setFaltasRealtimeEvent({ type: 'deleted', data, at: Date.now() });
+      refreshStats();
     });
 
     socket.on('note:created', (data) => {
@@ -346,7 +352,12 @@ export default function App() {
               boxSizing: 'border-box',
             }}>
             {page === 'dashboard' && (
-              <Dashboard stats={stats} activityFeed={activityFeed} />
+              <Dashboard
+                stats={stats}
+                activityFeed={activityFeed}
+                user={user}
+                onNavigate={handleNavigate}
+              />
             )}
             {page === 'tabela' && (
               <Tabela

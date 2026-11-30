@@ -49,6 +49,14 @@ async function connectToDatabase() {
   return database;
 }
 
+async function closeDatabase() {
+  if (client) {
+    await client.close();
+    client = null;
+    database = null;
+  }
+}
+
 function getDb() {
   if (!database) {
     throw new Error('Banco de dados ainda não inicializado.');
@@ -70,6 +78,7 @@ function getCollections() {
     appMeta: db.collection('app_meta'),
     auditoriaAlunos: db.collection('auditoria_alunos'),
     pacotesAula: db.collection('pacotes_aula'),
+    pacotesBaseMensal: db.collection('pacotes_base_mensal'),
     moveEduFaltas: db.collection('moveedu_faltas'),
   };
 }
@@ -101,6 +110,7 @@ async function ensureIndexes() {
   await ensureIndex(auditoriaAlunos, { turno: 1 });
   await ensureIndex(auditoriaAlunos, { updated_at: -1 });
   await ensureIndex(getCollections().pacotesAula, { codigo_franquia: 1, ano: 1, mes: 1 }, { unique: true });
+  await ensureIndex(getCollections().pacotesBaseMensal, { codigo_franquia: 1, ano: 1, mes: 1 }, { unique: true });
   await ensureIndex(getCollections().moveEduFaltas, { codigo_franquia: 1 }, { unique: true });
 }
 
@@ -558,7 +568,98 @@ async function saveMoveEduFranchises(userId, franchises) {
   );
 }
 
+async function getPacoteBaseMensal(codigoFranquia, mes, ano) {
+  const { pacotesBaseMensal } = getCollections();
+  return pacotesBaseMensal.findOne({
+    codigo_franquia: Number(codigoFranquia),
+    mes: Number(mes),
+    ano: Number(ano),
+  });
+}
+
+async function savePacoteBaseMensal(baseDoc) {
+  if (!baseDoc || typeof baseDoc !== 'object') {
+    throw new Error('Documento de base mensal inválido.');
+  }
+  const codigoFranquia = Number(baseDoc.codigo_franquia ?? baseDoc.codigoFranquia);
+  const mes = Number(baseDoc.mes);
+  const ano = Number(baseDoc.ano);
+  if (!Number.isInteger(codigoFranquia) || codigoFranquia <= 0 || !Number.isInteger(mes) || !Number.isInteger(ano)) {
+    throw new Error('Franquia, mês e ano válidos são obrigatórios para salvar a base mensal.');
+  }
+
+  const { pacotesBaseMensal } = getCollections();
+  const payload = {
+    ...baseDoc,
+    codigo_franquia: codigoFranquia,
+    mes,
+    ano,
+    updated_at: new Date().toISOString(),
+  };
+  delete payload._id;
+
+  await pacotesBaseMensal.replaceOne(
+    { codigo_franquia: codigoFranquia, ano, mes },
+    payload,
+    { upsert: true }
+  );
+  return getPacoteBaseMensal(codigoFranquia, mes, ano);
+}
+
+async function updatePacoteBaseOverride(codigoFranquia, mes, ano, qtdManualOverride, userId = null) {
+  const { pacotesBaseMensal } = getCollections();
+  const existing = await getPacoteBaseMensal(codigoFranquia, mes, ano);
+  const parsedOverride =
+    qtdManualOverride === null || qtdManualOverride === undefined || qtdManualOverride === ''
+      ? null
+      : Math.max(1, Math.floor(Number(qtdManualOverride)));
+
+  const nowIso = new Date().toISOString();
+  if (!existing) {
+    const doc = {
+      codigo_franquia: Number(codigoFranquia),
+      mes: Number(mes),
+      ano: Number(ano),
+      travada: true,
+      origem: parsedOverride !== null ? 'QUANTIDADE_MANUAL' : 'AUTO_PRIMEIRA_SYNC',
+      qtd_manual_override: parsedOverride,
+      total_base: parsedOverride ?? 0,
+      total_ativos_inicio: parsedOverride ?? 0,
+      total_inativos_inicio: 0,
+      contratos: [],
+      marco_aulas_formacoes: {},
+      marco_aulas_materias: {},
+      fechada_em: nowIso,
+      fechada_por: userId,
+      updated_at: nowIso,
+    };
+    await pacotesBaseMensal.insertOne(doc);
+    return getPacoteBaseMensal(codigoFranquia, mes, ano);
+  }
+
+  const fallbackOrigem = existing.origem === 'QUANTIDADE_MANUAL'
+    ? 'AUTO_PRIMEIRA_SYNC'
+    : (existing.origem || 'AUTO_PRIMEIRA_SYNC');
+
+  await pacotesBaseMensal.updateOne(
+    { codigo_franquia: Number(codigoFranquia), ano: Number(ano), mes: Number(mes) },
+    {
+      $set: {
+        travada: true,
+        origem: parsedOverride !== null ? 'QUANTIDADE_MANUAL' : fallbackOrigem,
+        qtd_manual_override: parsedOverride,
+        updated_at: nowIso,
+        ...(userId ? { fechada_por: userId } : {}),
+      },
+    }
+  );
+  return getPacoteBaseMensal(codigoFranquia, mes, ano);
+}
+
 async function savePacoteAulaSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.pacotesCompilado)) {
+    throw new Error('Snapshot de pacotes inválido ou incompleto; gravação cancelada para preservar a integridade.');
+  }
   const { pacotesAula } = getCollections();
   await pacotesAula.replaceOne(
     { codigo_franquia: Number(snapshot.codigoFranquia), ano: Number(snapshot.ano), mes: Number(snapshot.mes) },
@@ -568,12 +669,76 @@ async function savePacoteAulaSnapshot(snapshot) {
 }
 
 async function getPacoteAulaSnapshot(codigoFranquia, mes, ano) {
-  const { pacotesAula } = getCollections();
-  return pacotesAula.findOne({
+  const db = getDb();
+  const { pacotesAula, auditoriaAlunos } = getCollections();
+  const snapshot = await pacotesAula.findOne({
     codigo_franquia: Number(codigoFranquia),
     mes: Number(mes),
     ano: Number(ano),
   });
+
+  if (!snapshot || !Array.isArray(snapshot.pacotesCompilado) || snapshot.pacotesCompilado.length === 0) {
+    return snapshot;
+  }
+
+  const needsPhoneEnrichment = snapshot.pacotesCompilado.some(
+    (item) => !item.telefoneAluno && !item.telefoneResponsavel
+  );
+  if (!needsPhoneEnrichment) {
+    return snapshot;
+  }
+
+  // Enriquecimento em memória (somente leitura) com telefones já salvos no banco caso o snapshot anterior ainda não os tenha
+  const phoneMap = new Map();
+  try {
+    const baseDocs = await db
+      .collection('pacotes_base_mensal')
+      .find({ codigo_franquia: Number(codigoFranquia) })
+      .project({ contratos: 1 })
+      .toArray();
+    for (const bDoc of baseDocs) {
+      for (const c of Array.isArray(bDoc.contratos) ? bDoc.contratos : []) {
+        const cId = Number(c.contrato || 0);
+        if (cId > 0 && (c.telefone_aluno || c.telefone_responsavel) && !phoneMap.has(cId)) {
+          phoneMap.set(cId, {
+            telefoneAluno: normalizeText(c.telefone_aluno),
+            telefoneResponsavel: normalizeText(c.telefone_responsavel),
+          });
+        }
+      }
+    }
+
+    const audDocs = await auditoriaAlunos
+      .find({}, { projection: { contrato: 1, telefone_aluno: 1, telefone_responsavel: 1 } })
+      .toArray();
+    for (const aDoc of audDocs) {
+      const cId = Number(aDoc.contrato || 0);
+      if (cId > 0 && (aDoc.telefone_aluno || aDoc.telefone_responsavel) && !phoneMap.has(cId)) {
+        phoneMap.set(cId, {
+          telefoneAluno: normalizeText(aDoc.telefone_aluno),
+          telefoneResponsavel: normalizeText(aDoc.telefone_responsavel),
+        });
+      }
+    }
+  } catch (_err) {
+    return snapshot;
+  }
+
+  if (phoneMap.size === 0) return snapshot;
+
+  return {
+    ...snapshot,
+    pacotesCompilado: snapshot.pacotesCompilado.map((item) => {
+      if (item.telefoneAluno || item.telefoneResponsavel) return item;
+      const found = phoneMap.get(Number(item.contrato || 0));
+      if (!found) return item;
+      return {
+        ...item,
+        telefoneAluno: found.telefoneAluno || '',
+        telefoneResponsavel: found.telefoneResponsavel || '',
+      };
+    }),
+  };
 }
 
 async function saveMoveEduFaltasSnapshot(codigoFranquia, items, updatedAt = new Date().toISOString(), mes, ano) {
@@ -921,6 +1086,57 @@ async function createReposicoesFromFaltas(faltaIds = [], userId, reposicaoData =
   return created;
 }
 
+async function listSavedMoveEduFranchises() {
+  const { pacotesAula } = getCollections();
+  const docs = await pacotesAula
+    .find({}, { projection: { codigoFranquia: 1, codigo_franquia: 1, nomeFranquia: 1 } })
+    .toArray();
+  const map = new Map();
+  for (const doc of docs) {
+    const id = Number(doc.codigoFranquia || doc.codigo_franquia || 0);
+    if (id > 0 && !map.has(id)) {
+      map.set(id, {
+        codigoFranquia: id,
+        codigoEmpresa: 5,
+        nomeFranquia: normalizeText(doc.nomeFranquia, `Franquia #${id}`),
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
+async function getDashboardPacoteSnapshot(allowedFranchiseIds, mes, ano) {
+  const { pacotesAula } = getCollections();
+  if (Array.isArray(allowedFranchiseIds) && allowedFranchiseIds.length === 0) {
+    return null;
+  }
+  const franchiseFilter = Array.isArray(allowedFranchiseIds)
+    ? { codigo_franquia: { $in: allowedFranchiseIds.map(Number) } }
+    : {};
+
+  let doc = await pacotesAula.findOne({
+    ...franchiseFilter,
+    mes: Number(mes),
+    ano: Number(ano),
+  });
+
+  if (!doc) {
+    const latest = await pacotesAula
+      .find(franchiseFilter)
+      .sort({ ano: -1, mes: -1, ultimaSincronizacaoEm: -1 })
+      .limit(1)
+      .toArray();
+    doc = latest[0] || null;
+  }
+
+  if (!doc) return null;
+  const fId = Number(doc.codigoFranquia || doc.codigo_franquia || 0);
+  const m = Number(doc.mes || mes);
+  const y = Number(doc.ano || ano);
+  const baseMensal = await getPacoteBaseMensal(fId, m, y);
+  return { snapshot: doc, baseMensal };
+}
+
 async function computeStats() {
   const { reposicoes } = getCollections();
   const rows = await reposicoes.find({}).toArray();
@@ -1186,6 +1402,7 @@ async function syncFaltasFromAuditoria(userId) {
 
 module.exports = {
   addActivity,
+  closeDatabase,
   computeStats,
   createFalta,
   createNote,
@@ -1217,6 +1434,11 @@ module.exports = {
   saveMoveEduFaltasSnapshot,
   savePacoteAulaSnapshot,
   getPacoteAulaSnapshot,
+  getDashboardPacoteSnapshot,
+  listSavedMoveEduFranchises,
+  getPacoteBaseMensal,
+  savePacoteBaseMensal,
+  updatePacoteBaseOverride,
   sanitizeUser,
   syncFaltasFromAuditoria,
   updateFalta,

@@ -106,6 +106,7 @@ export const api = {
   getPacotesAulaFranquias: () => client.get('/pacotes-aula/franquias').then((r) => r.data),
   getPacotesAula: (params) => client.get('/pacotes-aula', { params }).then((r) => r.data),
   atualizarPacotesAula: (params) => client.post('/pacotes-aula/atualizar', params).then((r) => r.data),
+  atualizarBaseMensalPacotes: (data) => client.put('/pacotes-aula/base-mensal', data).then((r) => r.data),
   getFaltas: (params = {}) => client.get('/faltas', { params }).then((r) => r.data),
   getFalta: (id) => client.get(`/faltas/${id}`).then((r) => r.data),
   createFalta: (data) => client.post('/faltas', data).then((r) => r.data),
