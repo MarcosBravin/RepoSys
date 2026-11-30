@@ -205,15 +205,15 @@ test('Cenário 8: Faltas, matérias canceladas e degustação não contabilizam 
   assert.equal(compiledItems[0].presencas, 1);
 });
 
-test('Cenário 9: Reposições, preservação de 2 aulas no mesmo dia (Data 00:00:00 + Hora distinta) e denominador seguro', () => {
+test('Cenário 9: Presenças (PresencaFalta) NUNCA contam como aulas concluídas no pacote; frequência e pacote são independentes', () => {
   const item = criarContratoBase({
     presences: [
-      // Duas aulas normais no mesmo dia (16:00 e 17:00) sem Codigo único -> ambas devem contar!
+      // Duas presenças normais no mesmo dia (16:00 e 17:00) -> contam em presencas, NUNCA em qtdAulaRealizada!
       { CodigoContratoCurso: 6392908, CodigoContratoCursoMateria: 9001, Materia: 'Excel 2021', Data: '2026-10-05T00:00:00', Hora: '16:00:00', PresencaOuFalta: 'Presença', Tipo: 'Normal' },
       { CodigoContratoCurso: 6392908, CodigoContratoCursoMateria: 9001, Materia: 'Excel 2021', Data: '2026-10-05T00:00:00', Hora: '17:00:00', PresencaOuFalta: 'Presença', Tipo: 'Normal' },
-      // Uma falta em agendamento de reposição -> NÃO deve somar em reposicoes nem em aulas realizadas
+      // Uma falta em agendamento de reposição -> conta em faltas, não em reposições
       { CodigoContratoCurso: 6392908, CodigoContratoCursoMateria: 9001, Materia: 'Excel 2021', Data: '2026-10-08T00:00:00', Hora: '14:00:00', PresencaOuFalta: 'Falta', Tipo: 'Reposição' },
-      // Duas reposições efetivamente realizadas no mês
+      // Duas reposições efetivamente presentes no mês -> contam em presencas e reposicoes, NUNCA em qtdAulaRealizada!
       { CodigoContratoCurso: 6392908, CodigoContratoCursoMateria: 9001, Materia: 'Excel 2021', Data: '2026-10-10T00:00:00', Hora: '09:00:00', PresencaOuFalta: 'Presença', Tipo: 'Reposição' },
       { CodigoContratoCurso: 6392908, CodigoContratoCursoMateria: 9001, Materia: 'Excel 2021', Data: '2026-10-10T00:00:00', Hora: '10:00:00', PresencaOuFalta: 'Presença', Tipo: 'Reposição' },
     ],
@@ -226,15 +226,30 @@ test('Cenário 9: Reposições, preservação de 2 aulas no mesmo dia (Data 00:0
     now: new Date('2026-11-15T12:00:00Z'),
   });
 
-  assert.equal(compiledItems[0].qtdAulaRealizada, 4);
-  assert.equal(compiledItems[0].percentualPacote, 50);
+  // Sem ObterRelatorioFicha e sem evolução de QtdAulasConcluidas no DBAcad, aulas concluídas = 0 (presenças não contam!)
+  assert.equal(compiledItems[0].qtdAulaRealizada, 0);
+  assert.equal(compiledItems[0].percentualPacote, 0);
+  assert.equal(compiledItems[0].emDiaPacote, false);
   assert.equal(compiledItems[0].presencas, 4);
   assert.equal(compiledItems[0].faltas, 1);
   assert.equal(compiledItems[0].reposicoes, 2);
+  assert.equal(compiledItems[0].deltaRetencao, 4);
   // Reposições (2) > Faltas (1): denominador não pode diminuir abaixo de presenças nem passar de 100%
   assert.equal(compiledItems[0].porcentagemPresenca, 100);
   assert.equal(compiledItems[0].qtdAgendamento, 2);
-  assert.equal(detailedItems.filter((d) => d.tipoAula === 'Reposição').length, 2);
+  assert.equal(detailedItems.length, 0);
+
+  // Snapshot legado com origemQtdAula = 'PresencaFalta' deve ser zerado na leitura para não inflar pacotes com presenças
+  const saneado = normalizeSnapshotForRead({
+    pacotesCompilado: [
+      { contrato: 10, contratoCurso: 100, aluno: 'Aluno Presença Sem Aula', alunoNovo: 'Não', origemQtdAula: 'PresencaFalta', qtdAulaRealizada: 8, qtdAulaPrevistaPacote: 8, percentualPacote: 100, presencas: 8, faltas: 0, reposicoes: 0, porcentagemPresenca: 100 },
+    ],
+  });
+  assert.equal(saneado.pacotesCompilado[0].qtdAulaRealizada, 0);
+  assert.equal(saneado.pacotesCompilado[0].emDiaPacote, false);
+  assert.equal(saneado.pacotesCompilado[0].deltaRetencao, 8);
+  assert.equal(saneado.resumo.totalEmDiaNaBase, 0);
+  assert.equal(saneado.resumo.diferencaPresencaPacote, 100);
 
   assert.equal(calcularPorcentagemPresenca({ presencas: 6, faltas: 0, reposicoes: 4 }), 100);
 });
@@ -604,4 +619,97 @@ test('Cenário 12: Contratos combo (Dinâmica + Inglês), módulo de Robótica d
   assert.equal(resumoCombo.resumo.totalVeteranosAtrasadosAtivos, 1);
   assert.equal(resumoCombo.resumo.totalRenovacaoFuturaDescontados, 1);
   assert.equal(resumoCombo.resumo.percentualPacoteOficial, 50);
+});
+
+test('Cenário 13: Régua semanal oficial (dias 7/14/21/28 -> 2+/4+/6+/8+ aulas), Sala Renovação, múltiplas formações e Meta 90%', () => {
+  const { availableLessons } = require('./moveedu');
+
+  assert.deepEqual(availableLessons(11, 2026, new Date(2026, 10, 7, 12, 0, 0)), { week: 1, lessons: 2, isCurrentMonth: true });
+  assert.deepEqual(availableLessons(11, 2026, new Date(2026, 10, 14, 12, 0, 0)), { week: 2, lessons: 4, isCurrentMonth: true });
+  assert.deepEqual(availableLessons(11, 2026, new Date(2026, 10, 21, 12, 0, 0)), { week: 3, lessons: 6, isCurrentMonth: true });
+  assert.deepEqual(availableLessons(11, 2026, new Date(2026, 10, 28, 12, 0, 0)), { week: 4, lessons: 8, isCurrentMonth: true });
+
+  // Dia 30 (segunda-feira de manhã, antes do horário de aula de segunda às 16h): aluno com 6 aulas concluídas NÃO fica em dia na 4ª semana!
+  const seisAulasDia30 = criarContratoBase({
+    contractId: 600001,
+    contractCourseId: 610001,
+    subjects: [
+      { CodigoContratoCurso: 610001, CodigoContratoCursoMateria: 9101, CodigoMateria: 101, NomeMateria: 'Excel', CodigoStatus: 1, Degustacao: 'N', QtdAulasConcluidas: 6 },
+    ],
+  });
+  const resDia30 = compilarContratoMoveEdu(seisAulasDia30, {
+    usarFicha: false,
+    marcoAulasFormacoes: { '610001': 0 },
+    month: 11,
+    year: 2026,
+    now: new Date(2026, 10, 30, 10, 0, 0),
+  });
+  assert.equal(resDia30.compiledItems[0].qtdAulaRealizada, 6);
+  assert.equal(resDia30.compiledItems[0].emDiaPacote, false);
+
+  // Aluno colocado na "Sala Renovação" -> descontado como Renovação futura
+  const salaRenovacao = criarContratoBase({
+    contractId: 600002,
+    contractCourseId: 610002,
+    schedules: [
+      { CodigoAgendamentoAluno: 1, CodigoContratoCurso: 610002, DiaDaSemana: 2, HoraInicio: '14:00:00', HoraFim: '16:00:00', QtdAula: 2, NomeSala: 'Sala Renovação' },
+    ],
+  });
+  const resSalaRenov = compilarContratoMoveEdu(salaRenovacao, {
+    usarFicha: false,
+    marcoAulasFormacoes: { '610002': 0 },
+    month: 11,
+    year: 2026,
+    now: new Date(2026, 10, 30, 10, 0, 0),
+  });
+  assert.equal(resSalaRenov.compiledItems[0].ehRenovacaoFutura, true);
+  assert.equal(resSalaRenov.compiledItems[0].foraDaBase, true);
+
+  // Exemplo oficial do treinamento: Base ajustada = 310, Formações entregues = 279, Presença = 95% -> Entrega = 90%, Meta = 279, Faltam = 0, Diferença = 5 p.p.
+  const formacoesExemplo = [];
+  for (let i = 1; i <= 279; i++) {
+    formacoesExemplo.push({
+      contrato: 80000 + i,
+      contratoCurso: 85000 + i,
+      aluno: `Aluno Entregue ${i}`,
+      alunoNovo: 'Não',
+      origemQtdAula: 'Evolução DBAcad (API)',
+      qtdAulaRealizada: 8,
+      qtdAulaPrevistaPacote: 8,
+      percentualPacote: 100,
+      presencas: 19,
+      faltas: 1,
+      reposicoes: 0,
+      porcentagemPresenca: 95,
+    });
+  }
+  for (let i = 1; i <= 31; i++) {
+    formacoesExemplo.push({
+      contrato: 81000 + i,
+      contratoCurso: 86000 + i,
+      aluno: `Aluno Pendente ${i}`,
+      alunoNovo: 'Não',
+      origemQtdAula: 'Evolução DBAcad (API)',
+      qtdAulaRealizada: 4,
+      qtdAulaPrevistaPacote: 8,
+      percentualPacote: 50,
+      presencas: 19,
+      faltas: 1,
+      reposicoes: 0,
+      porcentagemPresenca: 95,
+    });
+  }
+
+  const exemploNorm = normalizeSnapshotForRead({
+    qtdAulaDisponivelPadrao: 8,
+    pacotesCompilado: formacoesExemplo,
+  });
+  assert.equal(exemploNorm.resumo.totalBaseFixa, 310);
+  assert.equal(exemploNorm.resumo.totalEmDiaNaBase, 279);
+  assert.equal(exemploNorm.resumo.percentualPacoteOficial, 90);
+  assert.equal(exemploNorm.resumo.metaMinimaFormacoes90, 279);
+  assert.equal(exemploNorm.resumo.faltamParaMeta90, 0);
+  assert.equal(exemploNorm.resumo.metaAtingida, true);
+  assert.equal(exemploNorm.resumo.mediaPercentualPresenca, 95);
+  assert.equal(exemploNorm.resumo.diferencaPresencaPacote, 5);
 });

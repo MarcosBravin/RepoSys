@@ -287,11 +287,15 @@ export default function Dashboard({ stats, activityFeed, onNavigate }) {
             }}>
             <StatCard
               icon={<TrendingUpIcon />}
-              label="Conclusão oficial do pacote"
+              label="Entrega de pacotes (Meta 90%)"
               value={`${pacResumo.percentualPacoteOficial}%`}
-              color={pacResumo.percentualPacoteOficial >= 85 ? COLORS.sim : COLORS.secondary}
+              color={pacResumo.percentualPacoteOficial >= 90 ? COLORS.sim : COLORS.secondary}
               progress={pacResumo.percentualPacoteOficial}
-              sub={`${pacResumo.totalEmDiaNaBase} de ${pacResumo.totalBaseFixa} contratos da base em dia`}
+              sub={
+                (pacResumo.faltamParaMeta90 || 0) > 0
+                  ? `${pacResumo.totalEmDiaNaBase}/${pacResumo.totalBaseFixa} entregues · Meta 90%: ${pacResumo.metaMinimaFormacoes90} (faltam ${pacResumo.faltamParaMeta90})`
+                  : `${pacResumo.totalEmDiaNaBase}/${pacResumo.totalBaseFixa} entregues · Meta de 90% atingida!`
+              }
               onClick={onNavigate ? () => onNavigate('pacotes-aula') : null}
             />
             <StatCard
@@ -304,14 +308,10 @@ export default function Dashboard({ stats, activityFeed, onNavigate }) {
             />
             <StatCard
               icon={<CheckCircleIcon />}
-              label="Veteranos em dia"
+              label="Formações entregues vs Presença"
               value={pacResumo.totalEmDiaNaBase}
               color={COLORS.sim}
-              sub={
-                (pacResumo.totalInglesDescontados || 0) > 0
-                  ? `Presença: ${pacResumo.mediaPercentualPresenca}% · ${pacResumo.totalInglesDescontados} Inglês descontado(s)`
-                  : `Presença média na base: ${pacResumo.mediaPercentualPresenca}%`
-              }
+              sub={`Presença: ${pacResumo.mediaPercentualPresenca}% (Meta 90%) · Dif.: ${(pacResumo.diferencaPresencaPacote || 0) > 0 ? '+' : ''}${pacResumo.diferencaPresencaPacote ?? 0} p.p.`}
               onClick={onNavigate ? () => onNavigate('pacotes-aula') : null}
             />
             <StatCard
@@ -378,7 +378,7 @@ export default function Dashboard({ stats, activityFeed, onNavigate }) {
                                     height: 6,
                                     borderRadius: 3,
                                     '& .MuiLinearProgress-bar': {
-                                      bgcolor: ed.percentualPacote >= 85 ? '#10B981' : '#38BDF8',
+                                      bgcolor: ed.percentualPacote >= 90 ? '#10B981' : '#38BDF8',
                                     },
                                   }}
                                 />

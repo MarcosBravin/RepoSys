@@ -1062,12 +1062,9 @@ function buildDashboardPacotesSummary(normalizedSnapshot) {
   for (const item of normalizedSnapshot.pacotesCompilado) {
     const ed = item.educador || 'Sem educador';
     if (!edMap.has(ed)) {
-      edMap.set(ed, { educador: ed, contratos: new Map() });
+      edMap.set(ed, { educador: ed, items: [] });
     }
-    const acc = edMap.get(ed);
-    const cKey = String(item.contrato || item.contratoCurso);
-    if (!acc.contratos.has(cKey)) acc.contratos.set(cKey, []);
-    acc.contratos.get(cKey).push(item);
+    edMap.get(ed).items.push(item);
   }
 
   const porEducador = Array.from(edMap.values())
@@ -1079,25 +1076,20 @@ function buildDashboardPacotesSummary(normalizedSnapshot) {
       let atrasados = 0;
       let inativos = 0;
 
-      for (const items of ed.contratos.values()) {
-        const eligibleItems = items.filter((i) => !i.ehDescontadoBase);
-        if (eligibleItems.length === 0) {
-          if (items.some((i) => i.alunoNovo === 'Sim') && !items.some((i) => i.ehRenovacaoFutura)) {
-            novos += 1;
-          } else {
-            descontados += 1;
-          }
+      for (const item of ed.items) {
+        if (item.ehDescontadoBase) {
+          descontados += 1;
           continue;
         }
-        if (eligibleItems.some((i) => i.alunoNovo === 'Sim')) {
+        if (item.alunoNovo === 'Sim') {
           novos += 1;
           continue;
         }
 
         totalBase += 1;
-        if (eligibleItems.every((i) => i.ehInativo)) {
+        if (item.ehInativo) {
           inativos += 1;
-        } else if (eligibleItems.filter((i) => !i.ehInativo).every((i) => i.emDiaPacote)) {
+        } else if (item.emDiaPacote) {
           emDia += 1;
         } else {
           atrasados += 1;
@@ -1130,8 +1122,8 @@ function buildDashboardPacotesSummary(normalizedSnapshot) {
     .sort(
       (a, b) =>
         (a.qtdAulaRealizada ?? 0) - (b.qtdAulaRealizada ?? 0) ||
-        (b.faltas ?? 0) - (a.faltas ?? 0) ||
-        (b.deltaRetencao ?? 0) - (a.deltaRetencao ?? 0)
+        (b.deltaRetencao ?? 0) - (a.deltaRetencao ?? 0) ||
+        (b.faltas ?? 0) - (a.faltas ?? 0)
     )
     .slice(0, 6)
     .map((it) => ({
@@ -1173,6 +1165,12 @@ function buildDashboardPacotesSummary(normalizedSnapshot) {
       totalAlunosNovos: r.totalAlunosNovos ?? 0,
       totalRetencaoSala: r.totalRetencaoSala ?? 0,
       mediaPercentualPresenca: r.mediaPercentualPresenca ?? 0,
+      diferencaPresencaPacote: r.diferencaPresencaPacote ?? 0,
+      metaPercentualOficial: r.metaPercentualOficial ?? 90,
+      metaMinimaFormacoes90: r.metaMinimaFormacoes90 ?? Math.ceil((r.totalBaseFixa ?? 0) * 0.9),
+      faltamParaMeta90: r.faltamParaMeta90 ?? 0,
+      metaAtingida: Boolean(r.metaAtingida),
+      aguardandoMarcoDBAcad: Boolean(r.aguardandoMarcoDBAcad),
     },
     porEducador,
     alunosAtencaoTop,

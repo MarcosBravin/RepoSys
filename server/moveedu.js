@@ -281,15 +281,14 @@ function availableLessons(month, year, now = new Date(), packageTarget = DEFAULT
     return { week: 4, lessons: target, isCurrentMonth: false };
   }
 
-  let first = new Date(now.getFullYear(), now.getMonth(), 1);
-  let monday = (8 - first.getDay()) % 7;
-  first.setDate(first.getDate() + monday);
-  if (now.getDate() <= first.getDate()) {
-    first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    monday = (8 - first.getDay()) % 7;
-    first.setDate(first.getDate() + monday);
-  }
-  const week = Math.max(1, Math.min(4, Math.floor((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - first) / 604800000) + 1));
+  // Régua oficial do treinamento pedagógico (fechamentos dias 7, 14, 21 e 28 -> 2+, 4+, 6+ e 8+ aulas concluídas)
+  const day = now.getDate();
+  let week = 4;
+  if (day <= 7) week = 1;
+  else if (day <= 14) week = 2;
+  else if (day <= 21) week = 3;
+  else week = 4;
+
   return {
     week,
     lessons: roundTwoDecimals(week * lessonsPerWeek),
@@ -407,7 +406,9 @@ function calcularPorcentagemPresenca({ presencas, faltas, reposicoes } = {}) {
   return roundTwoDecimals(Math.min(100.0, Math.max(0.0, rawPct)));
 }
 
-const REGRAS_BASE_VERSAO = 2;
+const REGRAS_BASE_VERSAO = 3;
+const META_OFICIAL_PACOTE_PCT = 90;
+const META_OFICIAL_PRESENCA_PCT = 90;
 
 function normalizePlainText(value) {
   return text(value)
@@ -456,9 +457,20 @@ function isFutureRenewalLabel(value) {
   if (!norm) return false;
   return (
     norm.includes('renovacao futura') ||
+    norm.includes('sala renovacao') ||
+    norm.includes('sala de renovacao') ||
     norm.includes('inicio futuro') ||
     (norm.includes('renovacao') && norm.includes('futur'))
   );
+}
+
+function isRenewalRoomSchedule(schedule) {
+  if (!schedule || typeof schedule !== 'object') return false;
+  const roomText = normalizePlainText(
+    field(schedule, 'NomeSala', 'DescricaoSala', 'Sala', 'NomeTurma', 'Turma')
+  );
+  if (!roomText) return false;
+  return roomText.includes('renovacao');
 }
 
 function isSubjectValidBase(subject, freeSubjects = new Map()) {
@@ -498,8 +510,9 @@ function resolveDiscountReason({ ehRenovacaoFutura, ehIngles, ehRobotica, isNew 
   return null;
 }
 
-function normalizeLegacyCompiledItem(item) {
+function normalizeLegacyCompiledItem(item, options = {}) {
   if (!item || typeof item !== 'object') return item;
+  const { qtdAulaEsperadaPadrao = null } = options;
   const alunoNovo = item.alunoNovo === 'Sim' ? 'Sim' : 'Não';
   const isNew = alunoNovo === 'Sim';
   const ehInativo = Boolean(item.ehInativo || isInactiveStatus(item.codigoStatusContrato, item.statusContrato));
@@ -522,13 +535,18 @@ function normalizeLegacyCompiledItem(item) {
       normalizePlainText(item.estimativaConclusaoAulas).includes('robotica')
     )
   );
-  const ehRenovacaoFutura = Boolean(
-    item.ehRenovacaoFutura ||
+  const hasExplicitFutureRenewalLabel =
+    Boolean(item.ehSalaRenovacao) ||
     isFutureRenewalLabel(item.tipoContrato) ||
     isFutureRenewalLabel(item.statusContrato) ||
     isFutureRenewalLabel(item.statusFormacao) ||
-    isFutureRenewalLabel(item.formacao) ||
-    isFutureRenewalLabel(item.estimativaConclusaoAulas)
+    isFutureRenewalLabel(item.formacao);
+  const ehRenovacaoFutura = Boolean(
+    hasExplicitFutureRenewalLabel ||
+    (!isNew && !ehIngles && !ehRobotica && (
+      item.ehRenovacaoFutura ||
+      isFutureRenewalLabel(item.estimativaConclusaoAulas)
+    ))
   );
   const ehDescontadoBase = Boolean(ehIngles || ehRobotica || ehRenovacaoFutura);
   const motivoDescontoBase = resolveDiscountReason({ ehRenovacaoFutura, ehIngles, ehRobotica, isNew });
@@ -564,23 +582,12 @@ function normalizeLegacyCompiledItem(item) {
     };
   }
 
+  // Presenças nunca contam como aula concluída no pacote: itens descontados (Inglês, Robótica, Renovação futura) ficam com 0 no pacote
   if (ehDescontadoBase) {
-    const veioDeRegraAntigaIngles = String(item.origemQtdAula || '').startsWith('Regra Inglês');
-    const recebidaBruta = veioDeRegraAntigaIngles
-      ? numeric(item.presencas, 0)
-      : (item.qtdAulaRealizadaRecebida !== undefined
-          ? numeric(item.qtdAulaRealizadaRecebida, 0)
-          : numeric(item.qtdAulaRealizada, 0) + numeric(item.qtdAulaExtra, 0));
-    const metricasDescontado = calcularMetricasPacote({
-      qtdAulaRealizadaRecebida: recebidaBruta,
-      qtdAulaPrevistaPacote: prevista,
-    });
     const presencas = numeric(item.presencas, 0);
     const faltas = numeric(item.faltas, 0);
     const reposicoes = numeric(item.reposicoes, 0);
-    const taxaPresenca = veioDeRegraAntigaIngles
-      ? calcularPorcentagemPresenca({ presencas, faltas, reposicoes })
-      : numeric(item.porcentagemPresenca, calcularPorcentagemPresenca({ presencas, faltas, reposicoes }));
+    const taxaPresenca = calcularPorcentagemPresenca({ presencas, faltas, reposicoes });
     const labelDesconto = ehRenovacaoFutura
       ? 'Descontada (Renovação futura)'
       : (ehIngles ? 'Descontado (Inglês)' : 'Descontado (Robótica)');
@@ -597,31 +604,46 @@ function normalizeLegacyCompiledItem(item) {
       foraDaBase: true,
       emDiaPacote: false,
       deltaRetencao: 0,
-      ...metricasDescontado,
+      qtdAulaRealizadaRecebida: 0,
+      qtdAulaPrevistaPacote: prevista,
+      qtdAulaRealizada: 0,
+      qtdAulaExtra: 0,
+      percentualPacote: 0,
       porcentagemPresenca: taxaPresenca,
       estimativaConclusaoAulas: isNew ? `Aluno novo (${motivoDescontoBase})` : labelDesconto,
-      aulaSemanalRealizada: metricasDescontado.qtdAulaRealizada > 0 ? 'Sim' : 'Não',
-      origemQtdAula: veioDeRegraAntigaIngles
-        ? `Descontado da Base (${motivoDescontoBase})`
-        : (item.origemQtdAula || `Descontado da Base (${motivoDescontoBase})`),
+      aulaSemanalRealizada: 'Não',
+      origemQtdAula: `Descontado da Base (${motivoDescontoBase})`,
     };
   }
 
-  const recebida = item.qtdAulaRealizadaRecebida !== undefined
-    ? numeric(item.qtdAulaRealizadaRecebida, 0)
-    : (numeric(item.qtdAulaRealizada, 0) > prevista
-        ? numeric(item.qtdAulaRealizada, 0)
-        : numeric(item.qtdAulaRealizada, 0) + numeric(item.qtdAulaExtra, 0));
+  // Rejeita qualquer contagem legada oriunda de PresencaFalta (presenças na escola não equivalem a aulas concluídas no pacote)
+  const origemBruta = String(item.origemQtdAula || '');
+  const veioDePresenca = origemBruta === 'PresencaFalta' || origemBruta === 'Frequência MoveEdu';
+
+  const recebida = veioDePresenca
+    ? 0
+    : (item.qtdAulaRealizadaRecebida !== undefined
+        ? numeric(item.qtdAulaRealizadaRecebida, 0)
+        : (numeric(item.qtdAulaRealizada, 0) > prevista
+            ? numeric(item.qtdAulaRealizada, 0)
+            : numeric(item.qtdAulaRealizada, 0) + numeric(item.qtdAulaExtra, 0)));
 
   const metricas = calcularMetricasPacote({
     qtdAulaRealizadaRecebida: recebida,
     qtdAulaPrevistaPacote: prevista,
   });
 
-  const emDia = !isNew && (
-    isEstimateOnTrack(item.estimativaConclusaoAulas) ||
-    metricas.qtdAulaRealizada >= metricas.qtdAulaPrevistaPacote
-  );
+  const metaEsperada = qtdAulaEsperadaPadrao !== null && numeric(qtdAulaEsperadaPadrao, 0) > 0
+    ? Math.min(prevista, numeric(qtdAulaEsperadaPadrao, prevista))
+    : prevista;
+
+  const estimativaRecalculada = veioDePresenca
+    ? 'Aguardando marco DBAcad'
+    : (qtdAulaEsperadaPadrao !== null
+        ? estimate(metricas.qtdAulaRealizada, metaEsperada)
+        : (text(item.estimativaConclusaoAulas) || estimate(metricas.qtdAulaRealizada, metaEsperada)));
+
+  const emDia = !isNew && !veioDePresenca && metricas.qtdAulaRealizada >= metaEsperada;
   const deltaRetencao = Math.max(0, numeric(item.presencas, 0) - metricas.qtdAulaRealizadaRecebida);
 
   return {
@@ -637,7 +659,11 @@ function normalizeLegacyCompiledItem(item) {
     emDiaPacote: emDia,
     deltaRetencao,
     ...metricas,
-    origemQtdAula: item.origemQtdAula || 'Snapshot Anterior',
+    estimativaConclusaoAulas: estimativaRecalculada,
+    aulaSemanalRealizada: metricas.qtdAulaRealizada > 0 ? 'Sim' : 'Não',
+    origemQtdAula: veioDePresenca
+      ? 'Aguardando Marco DBAcad (Dia 1º)'
+      : (item.origemQtdAula || 'Snapshot Anterior'),
   };
 }
 
@@ -672,23 +698,21 @@ function resolveLessonScheduleType(dateParts, explicitKind, courseSchedules = []
 }
 
 /**
- * Extrai de forma determinística e idempotente as aulas realizadas de um ContratoCurso no mês/ano,
- * priorizando o endpoint acadêmico oficial (ObterRelatorioFicha) quando disponível para a franquia,
- * com fallback íntegro para PresencaFalta (preservando Data + Hora e vínculo exato de matéria).
+ * Extrai de forma determinística e idempotente as aulas concluídas de um ContratoCurso no mês/ano
+ * exclusivamente pelo endpoint acadêmico oficial (ObterRelatorioFicha).
+ * Presenças (PresencaFalta) NUNCA são contabilizadas como aulas concluídas no pacote.
  */
 function extrairAulasRealizadasContratoCurso({
-  contractId,
   contractCourseId,
   eligibleSubjects = [],
   fichaRows = [],
-  courseFrequencies = [],
   courseSchedules = [],
   month,
   year,
   usarFicha = false,
 }) {
   if (!eligibleSubjects.length) {
-    return { classEntries: [], origemQtdAula: usarFicha ? 'ObterRelatorioFicha' : 'PresencaFalta' };
+    return { classEntries: [], origemQtdAula: usarFicha ? 'ObterRelatorioFicha' : 'Aguardando Marco DBAcad (Dia 1º)' };
   }
 
   const eligibleCcmIds = new Set(
@@ -711,12 +735,13 @@ function extrairAulasRealizadasContratoCurso({
       const freqFlag = text(field(row, 'Frequencia')).toUpperCase();
       if (freqFlag.startsWith('F') || freqFlag.includes('FALTA') || freqFlag.includes('CANCEL')) continue;
 
-      const dateVal = field(row, 'DataPresenca', 'DataConclusao', 'DataRealizacao', 'DataAula');
+      const dateVal = field(row, 'DataConclusao', 'DataRealizacao', 'DataAula', 'DataPresenca');
       if (!dateVal || !dateInMonth(dateVal, month, year)) continue;
 
       const codigoAula = field(row, 'CodigoAula');
       const identificacaoAula = field(row, 'IdentificacaoAula');
-      if (codigoAula == null && identificacaoAula == null && field(row, 'DataPresenca') == null) continue;
+      const dataConclusaoExplicita = field(row, 'DataConclusao', 'DataRealizacao');
+      if (codigoAula == null && identificacaoAula == null && dataConclusaoExplicita == null) continue;
 
       const subject = findMatchingSubject(eligibleSubjects, {
         ccmId: rowCcmId,
@@ -749,52 +774,7 @@ function extrairAulasRealizadasContratoCurso({
     return { classEntries, origemQtdAula: 'ObterRelatorioFicha' };
   }
 
-  // Fallback determinístico por PresencaFalta (corrigindo preservação de múltiplos horários no mesmo dia e vínculo de matéria)
-  const seenCodes = new Set();
-  const seenSlots = new Set();
-  const classEntries = [];
-  let syntheticCounter = Number(contractId || 1) * 10000;
-
-  for (const frequency of asArray(courseFrequencies)) {
-    const rawKind = text(field(frequency, 'PresencaOuFalta'), '').toUpperCase();
-    if (!rawKind.startsWith('P')) continue; // Ignora faltas ('F'), cancelamentos ou vazios
-
-    const dateValue = field(frequency, 'Data');
-    if (!dateValue || !dateInMonth(dateValue, month, year)) continue;
-
-    const ccmId = Number(field(frequency, 'CodigoContratoCursoMateria') || 0);
-    if (ccmId > 0 && eligibleCcmIds.size > 0 && !eligibleCcmIds.has(ccmId)) continue;
-    const materiaId = Number(field(frequency, 'CodigoMateria') || 0);
-    const materiaName = text(field(frequency, 'Materia', 'NomeCurso'));
-    const subject = findMatchingSubject(eligibleSubjects, { ccmId, materiaId, materiaName });
-    if (!subject) continue;
-
-    const subjectCcmId = Number(field(subject, 'CodigoContratoCursoMateria') || ccmId || 0);
-    const explicitCode = field(frequency, 'Codigo');
-    const { date, slotKey } = buildDateTimeAndSlotKey(dateValue, field(frequency, 'Hora'));
-
-    if (explicitCode != null && String(explicitCode).trim() !== '') {
-      const codeKey = `${subjectCcmId}|id:${explicitCode}`;
-      if (seenCodes.has(codeKey)) continue;
-      seenCodes.add(codeKey);
-    }
-    const compositeSlotKey = `${contractCourseId}|${slotKey}`;
-    if (seenSlots.has(compositeSlotKey)) continue;
-    seenSlots.add(compositeSlotKey);
-
-    const dParts = monthParts(dateValue);
-    classEntries.push({
-      subjectId: subjectCcmId,
-      subjectName: text(field(subject, 'NomeMateria'), materiaName || 'Curso'),
-      lessonNumber: null,
-      date,
-      code: explicitCode != null ? Number(explicitCode) : (++syntheticCounter),
-      origem: 'Frequência MoveEdu',
-      type: resolveLessonScheduleType(dParts, field(frequency, 'Tipo'), courseSchedules),
-    });
-  }
-
-  return { classEntries, origemQtdAula: 'PresencaFalta' };
+  return { classEntries: [], origemQtdAula: 'Aguardando Marco DBAcad (Dia 1º)' };
 }
 
 function filterRecordsForCourse(records, { contractCourseId, isOnlyCourse, ccmIdsForCourse }) {
@@ -953,16 +933,17 @@ function compilarContratoMoveEdu(item, {
           allValidSubjects.every((s) => isRoboticsSubject(s)))
       )
     );
+    const isNew = Boolean(item.isNewStudent);
+    const hasRenewalRoom = asArray(item.schedules).some(isRenewalRoomSchedule);
     const hasFutureRenewal = Boolean(
-      onlyDiscountedCourses && (
+      onlyDiscountedCourses && !hasEnglish && !hasRobotics && (
+        hasRenewalRoom ||
         contractIsFutureRenewalByLabel ||
         (chosenAnalysis && chosenAnalysis.courseIsFutureRenewalByLabel) ||
-        contractStartsAfterMonth ||
-        (chosenAnalysis && chosenAnalysis.courseStartsAfterMonth)
+        (!isNew && (contractStartsAfterMonth || (chosenAnalysis && chosenAnalysis.courseStartsAfterMonth)))
       )
     );
     const ehDescontadoBase = Boolean(hasEnglish || hasRobotics || hasFutureRenewal);
-    const isNew = Boolean(item.isNewStudent);
     const motivoDescontoBase = resolveDiscountReason({
       ehRenovacaoFutura: hasFutureRenewal,
       ehIngles: hasEnglish,
@@ -1105,25 +1086,20 @@ function compilarContratoMoveEdu(item, {
       reposicoes: replacements,
     });
 
-    // Regra oficial da abertura do mês: Inglês e Robótica são descontados da base (não entram na Base Fixa nem em Em Dia)
+    // Regra oficial da abertura do mês: Inglês e Robótica são descontados da base (não entram na Base Fixa nem em Em Dia; presenças nunca contam no pacote)
     if (courseIsEnglish || courseIsRobotics) {
       if (statusCode !== 1) continue;
       const packageTarget = numeric(field(course, 'QtdAulaPrevistaPacote'), qtdAulaPrevistaPadrao);
-      const metricasDescontado = calcularMetricasPacote({
-        qtdAulaRealizadaRecebida: attendance,
-        qtdAulaPrevistaPacote: packageTarget,
-      });
       const discountedSourceSubjects = courseIsEnglish ? englishSubjects : roboticsSubjects;
       const subjectNames = [...new Set(discountedSourceSubjects.map((s) => text(field(s, 'NomeMateria')).trim()).filter(Boolean))];
       const isNew = Boolean(item.isNewStudent);
-      const isFuture = Boolean(courseIsFutureRenewalByLabel || ((contractStartsAfterMonth || courseStartsAfterMonth) && attendance === 0));
+      const fallbackCourseLabel = courseIsEnglish ? 'Inglês' : 'Robótica';
       const motivoDescontoBase = resolveDiscountReason({
-        ehRenovacaoFutura: isFuture,
+        ehRenovacaoFutura: false,
         ehIngles: courseIsEnglish,
         ehRobotica: courseIsRobotics,
         isNew,
       });
-      const fallbackCourseLabel = courseIsEnglish ? 'Inglês' : 'Robótica';
 
       compiledItems.push({
         contratoCurso: contractCourseId,
@@ -1136,7 +1112,7 @@ function compilarContratoMoveEdu(item, {
         alunoNovo: isNew ? 'Sim' : 'Não',
         ehIngles: courseIsEnglish,
         ehRobotica: courseIsRobotics,
-        ehRenovacaoFutura: isFuture,
+        ehRenovacaoFutura: false,
         ehDescontadoBase: true,
         motivoDescontoBase,
         ehInativo: false,
@@ -1144,7 +1120,11 @@ function compilarContratoMoveEdu(item, {
         foraDaBase: true,
         emDiaPacote: false,
         deltaRetencao: 0,
-        ...metricasDescontado,
+        qtdAulaRealizadaRecebida: 0,
+        qtdAulaPrevistaPacote: packageTarget,
+        qtdAulaRealizada: 0,
+        qtdAulaExtra: 0,
+        percentualPacote: 0,
         origemQtdAula: `Descontado da Base (${fallbackCourseLabel})`,
         formacao: text(courseNameRaw, fallbackCourseLabel),
         codigoStatusFormacao: statusCode,
@@ -1154,7 +1134,7 @@ function compilarContratoMoveEdu(item, {
         horasAgendamento: times.join(', '),
         qtdAgendamento,
         estimativaConclusaoAulas: isNew ? `Aluno novo (${fallbackCourseLabel})` : `Descontado (${fallbackCourseLabel})`,
-        aulaSemanalRealizada: metricasDescontado.qtdAulaRealizada > 0 ? 'Sim' : 'Não',
+        aulaSemanalRealizada: 'Não',
         presencas: attendance,
         faltas: absences,
         reposicoes: replacements,
@@ -1165,8 +1145,10 @@ function compilarContratoMoveEdu(item, {
       continue;
     }
 
+    const ehSalaRenovacao = courseSchedules.some(isRenewalRoomSchedule);
+
     if (!eligibleSubjects.length) {
-      if (courseIsFutureRenewalByLabel && statusCode === 1) {
+      if ((courseIsFutureRenewalByLabel || ehSalaRenovacao) && statusCode === 1) {
         const packageTarget = numeric(field(course, 'QtdAulaPrevistaPacote'), qtdAulaPrevistaPadrao);
         const isNew = Boolean(item.isNewStudent);
         compiledItems.push({
@@ -1181,6 +1163,7 @@ function compilarContratoMoveEdu(item, {
           ehIngles: false,
           ehRobotica: false,
           ehRenovacaoFutura: true,
+          ehSalaRenovacao,
           ehDescontadoBase: true,
           motivoDescontoBase: 'Renovação futura',
           ehInativo: false,
@@ -1215,11 +1198,9 @@ function compilarContratoMoveEdu(item, {
     }
 
     const { classEntries, origemQtdAula: rawOrigemQtdAula } = extrairAulasRealizadasContratoCurso({
-      contractId: item.contractId,
       contractCourseId,
       eligibleSubjects,
       fichaRows: contractFichaRows,
-      courseFrequencies,
       courseSchedules,
       month,
       year,
@@ -1240,7 +1221,7 @@ function compilarContratoMoveEdu(item, {
       Object.prototype.hasOwnProperty.call(marcoAulasFormacoes, ccKey)
     );
 
-    let qtdRecebida = classEntries.length;
+    let qtdRecebida = usarFicha ? classEntries.length : 0;
     let origemQtdAula = rawOrigemQtdAula;
 
     if (hasMarcoMateria) {
@@ -1260,9 +1241,11 @@ function compilarContratoMoveEdu(item, {
       origemQtdAula = 'Evolução DBAcad (API)';
     }
 
+    const isNew = Boolean(item.isNewStudent);
     const ehRenovacaoFutura = Boolean(
+      ehSalaRenovacao ||
       courseIsFutureRenewalByLabel ||
-      ((contractStartsAfterMonth || courseStartsAfterMonth) && qtdRecebida === 0 && attendance === 0)
+      (!isNew && (contractStartsAfterMonth || courseStartsAfterMonth) && qtdRecebida === 0)
     );
 
     // Regra SQL HUB: HAVING CC.CodigoStatus = 1 OR (CC.CodigoStatus <> 1 AND QtdAulaRealizada > 0)
@@ -1279,36 +1262,14 @@ function compilarContratoMoveEdu(item, {
     const availObj = availability || availableLessons(month, year, now, metricasPacote.qtdAulaPrevistaPacote);
     const availableCount = typeof availObj === 'number' ? availObj : availObj.lessons;
 
-    let completionEstimate = estimate(metricasPacote.qtdAulaRealizada, availableCount);
-    let weeklyClassCompleted = metricasPacote.qtdAulaRealizada > 0 ? 'Sim' : 'Não';
-
-    if (!ehRenovacaoFutura && availObj && availObj.isCurrentMonth && ['Abaixo do estimado', 'Muito abaixo do estimado'].includes(completionEstimate)) {
-      const weekDay = now.getDay();
-      const currentTime = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
-      const futureSchedule = courseSchedules.some((schedule) => {
-        const dateRep = field(schedule, 'DataReposicao');
-        const dateAvul = field(schedule, 'DataAvulso');
-        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const active = (!dateRep && !dateAvul) ||
-          (dateRep && new Date(dateRep) >= todayStart) ||
-          (dateAvul && new Date(dateAvul) >= todayStart);
-        const day = Number(field(schedule, 'DiaDaSemana'));
-        const [h, m, s] = timeText(field(schedule, 'HoraFim')).split(':').map(Number);
-        const hasNotPassed = weekDay < day || (weekDay === day && currentTime < h * 3600 + m * 60 + (s || 0));
-        const daysAhead = (day - weekDay + 7) % 7;
-        const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysAhead);
-        return active && hasNotPassed && next.getMonth() === now.getMonth();
-      });
-      if (futureSchedule) {
-        const prevWeekAvailable = Math.max(0, (availObj.week - 1) * (metricasPacote.qtdAulaPrevistaPacote / 4));
-        completionEstimate = estimate(metricasPacote.qtdAulaRealizada, prevWeekAvailable);
-        weeklyClassCompleted = 'Não';
-      }
-    }
+    const semMarcoDBAcad = origemQtdAula === 'Aguardando Marco DBAcad (Dia 1º)';
+    const completionEstimate = semMarcoDBAcad
+      ? 'Aguardando marco DBAcad'
+      : estimate(metricasPacote.qtdAulaRealizada, availableCount);
+    const weeklyClassCompleted = metricasPacote.qtdAulaRealizada > 0 ? 'Sim' : 'Não';
 
     const courseName = text(courseNameRaw, 'Formação');
     const subjectNames = [...new Set(eligibleSubjects.map((s) => text(field(s, 'NomeMateria')).trim()).filter(Boolean))];
-    const isNew = Boolean(item.isNewStudent);
     const ehDescontadoBase = ehRenovacaoFutura;
     const foraDaBase = Boolean(isNew || ehDescontadoBase);
     const motivoDescontoBase = resolveDiscountReason({
@@ -1317,10 +1278,8 @@ function compilarContratoMoveEdu(item, {
       ehRobotica: false,
       isNew,
     });
-    const emDiaPacote = !foraDaBase && (
-      isEstimateOnTrack(completionEstimate) ||
-      metricasPacote.qtdAulaRealizada >= metricasPacote.qtdAulaPrevistaPacote
-    );
+    // Critério estrito da progressão semanal (dias 7/14/21/28 -> 2+/4+/6+/8+ aulas concluídas no pacote; presenças não contam)
+    const emDiaPacote = !foraDaBase && !semMarcoDBAcad && metricasPacote.qtdAulaRealizada >= availableCount;
     const deltaRetencao = ehDescontadoBase ? 0 : Math.max(0, attendance - metricasPacote.qtdAulaRealizadaRecebida);
 
     compiledItems.push({
@@ -1335,6 +1294,7 @@ function compilarContratoMoveEdu(item, {
       ehIngles: false,
       ehRobotica: false,
       ehRenovacaoFutura,
+      ehSalaRenovacao,
       ehDescontadoBase,
       motivoDescontoBase,
       ehInativo: false,
@@ -1408,17 +1368,18 @@ function filtrarContratosElegiveisBase(contratosBase = [], contractsMap = null) 
 }
 
 function summarizeCompiledPacotes(compiledItems = [], options = {}) {
-  const { baseMensal = null, indicadoresEducadoresDBAcad = null } = options;
-  const normalized = asArray(compiledItems).map(normalizeLegacyCompiledItem);
+  const {
+    baseMensal = null,
+    indicadoresEducadoresDBAcad = null,
+    qtdAulaDisponivelPadrao = null,
+  } = options;
+  const normalized = asArray(compiledItems).map((item) =>
+    normalizeLegacyCompiledItem(item, { qtdAulaEsperadaPadrao: qtdAulaDisponivelPadrao })
+  );
   const sorted = [...normalized].sort((a, b) => String(a.aluno || '').localeCompare(String(b.aluno || ''), 'pt-BR'));
   const total = sorted.length;
 
-  // Agrupamento por contrato para apuração exata da meta mensal sobre a Base Fixa da abertura do mês
-  // Regras oficiais:
-  // - Ativos na abertura do mês: Incluídos
-  // - Inativos na abertura do mês: Incluídos
-  // - Matrículas realizadas durante o mês: Excluídas
-  // - Inglês / Robótica / Renovação futura: Descontados (em combos, ignora só a formação descontada)
+  // Agrupamento por contrato para apuração da Base de Compromisso da abertura do mês (Comercial -> Contrato: B_c = A + I - E - R)
   const contractsMap = new Map();
   for (const item of sorted) {
     const key = String(item.contrato || item.contratoCurso || '');
@@ -1434,10 +1395,7 @@ function summarizeCompiledPacotes(compiledItems = [], options = {}) {
   let totalRoboticaDescontados = 0;
   let totalRenovacaoFuturaDescontados = 0;
   let totalDescontadosVeteranos = 0;
-  let totalDinamicaVeteranosEmDia = 0;
   let totalInativosVeteranos = 0;
-  let totalVeteranosAtrasadosAtivos = 0;
-  let totalSemAulaVeteranosAtivos = 0;
 
   for (const items of contractsMap.values()) {
     const eligibleItems = items.filter((i) => !i.ehDescontadoBase);
@@ -1472,25 +1430,21 @@ function summarizeCompiledPacotes(compiledItems = [], options = {}) {
 
     totalContratosVeteranos += 1;
 
-    const isInactive = eligibleItems.every((i) => i.ehInativo);
-    if (isInactive) {
+    if (eligibleItems.every((i) => i.ehInativo)) {
       totalInativosVeteranos += 1;
-      continue;
-    }
-
-    const activeItems = eligibleItems.filter((i) => !i.ehInativo);
-    const allEmDia = activeItems.length > 0 && activeItems.every((i) => i.emDiaPacote);
-    if (allEmDia) {
-      totalDinamicaVeteranosEmDia += 1;
-    } else {
-      totalVeteranosAtrasadosAtivos += 1;
-      if (activeItems.every((i) => numeric(i.qtdAulaRealizada, 0) === 0)) {
-        totalSemAulaVeteranosAtivos += 1;
-      }
     }
   }
 
-  const totalEmDiaNaBase = totalDinamicaVeteranosEmDia;
+  // Na Gestão de Pacotes, o numerador F contabiliza as FORMAÇÕES elegíveis (Ativas + Concluídas vigentes, Aluno Novo = Não)
+  // que concluíram a meta de aulas da semana encerrada (2+, 4+, 6+ ou 8+ aulas concluídas; presenças nunca contam).
+  const itensNaBase = sorted.filter((item) => !item.foraDaBase);
+  const formacoesAtivasNaBase = itensNaBase.filter((item) => !item.ehInativo);
+  const totalFormacoesEntregues = formacoesAtivasNaBase.filter((item) => item.emDiaPacote).length;
+  const totalVeteranosAtrasadosAtivos = formacoesAtivasNaBase.filter((item) => !item.emDiaPacote).length;
+  const totalSemAulaVeteranosAtivos = formacoesAtivasNaBase.filter((item) => numeric(item.qtdAulaRealizada, 0) === 0).length;
+  const totalDinamicaVeteranosEmDia = totalFormacoesEntregues;
+
+  const totalEmDiaNaBase = totalFormacoesEntregues;
   const totalContratosDistintos = contractsMap.size;
   const overrideBase = numeric(baseMensal?.qtd_manual_override, 0);
   const storedBase = numeric(baseMensal?.total_base, 0);
@@ -1509,20 +1463,30 @@ function summarizeCompiledPacotes(compiledItems = [], options = {}) {
     ? roundTwoDecimals((totalEmDiaNaBase / totalBaseFixa) * 100)
     : 0;
 
-  const itensNaBase = sorted.filter((item) => !item.foraDaBase);
+  const metaMinimaFormacoes90 = totalBaseFixa > 0
+    ? Math.ceil(totalBaseFixa * (META_OFICIAL_PACOTE_PCT / 100))
+    : 0;
+  const faltamParaMeta90 = Math.max(0, metaMinimaFormacoes90 - totalEmDiaNaBase);
+  const metaAtingida = totalBaseFixa > 0 && percentualPacoteOficial >= META_OFICIAL_PACOTE_PCT;
+
   const mediaSimplesPercentualPacote = itensNaBase.length
     ? roundTwoDecimals(itensNaBase.reduce((sum, item) => sum + numeric(item.percentualPacote, 0), 0) / itensNaBase.length)
     : 0;
 
-  const veteranosAtivos = sorted.filter((item) => !item.foraDaBase && !item.ehInativo);
-  const mediaPercentualPresenca = veteranosAtivos.length
-    ? roundTwoDecimals(veteranosAtivos.reduce((sum, item) => sum + numeric(item.porcentagemPresenca, 0), 0) / veteranosAtivos.length)
+  const mediaPercentualPresenca = formacoesAtivasNaBase.length
+    ? roundTwoDecimals(formacoesAtivasNaBase.reduce((sum, item) => sum + numeric(item.porcentagemPresenca, 0), 0) / formacoesAtivasNaBase.length)
     : 0;
+
+  const diferencaPresencaPacote = roundTwoDecimals(mediaPercentualPresenca - percentualPacoteOficial);
+  const aguardandoMarcoDBAcad =
+    formacoesAtivasNaBase.length > 0 &&
+    formacoesAtivasNaBase.every((item) => String(item.origemQtdAula || '').startsWith('Aguardando Marco DBAcad'));
 
   return {
     sorted,
     summary: {
       totalFormacoes: total,
+      totalFormacoesNaBase: itensNaBase.length,
       totalContratosDistintos,
       totalBaseFixa,
       totalBaseCalculada,
@@ -1533,6 +1497,7 @@ function summarizeCompiledPacotes(compiledItems = [], options = {}) {
       qtdManualOverride: overrideBase > 0 ? overrideBase : null,
       totalContratosVeteranos,
       totalEmDiaNaBase,
+      totalFormacoesEntregues,
       totalDinamicaVeteranosEmDia,
       totalInglesVeteranos: 0,
       totalInglesDescontados,
@@ -1544,8 +1509,8 @@ function summarizeCompiledPacotes(compiledItems = [], options = {}) {
       totalVeteranosAtrasados: totalVeteranosAtrasadosAtivos + totalInativosVeteranos,
       totalAlunosNovos: totalContratosNovos,
       totalNovosIngles,
-      totalRetencaoSala: veteranosAtivos.filter((item) => numeric(item.deltaRetencao, 0) > 0).length,
-      totalPacotesConcluidos8Aulas: totalEmDiaNaBase,
+      totalRetencaoSala: formacoesAtivasNaBase.filter((item) => numeric(item.deltaRetencao, 0) > 0).length,
+      totalPacotesConcluidos8Aulas: formacoesAtivasNaBase.filter((item) => numeric(item.qtdAulaRealizada, 0) >= numeric(item.qtdAulaPrevistaPacote, DEFAULT_PACKAGE_LESSONS)).length,
       totalDentroOuAcimaEstimado: totalEmDiaNaBase,
       totalAbaixoOuMuitoAbaixo: totalVeteranosAtrasadosAtivos,
       totalSemAulaNoMes: totalSemAulaVeteranosAtivos + totalInativosVeteranos,
@@ -1553,6 +1518,13 @@ function summarizeCompiledPacotes(compiledItems = [], options = {}) {
       mediaPercentualPacote: percentualPacoteOficial,
       mediaSimplesPercentualPacote,
       mediaPercentualPresenca,
+      diferencaPresencaPacote,
+      metaPercentualOficial: META_OFICIAL_PACOTE_PCT,
+      metaPresencaOficial: META_OFICIAL_PRESENCA_PCT,
+      metaMinimaFormacoes90,
+      faltamParaMeta90,
+      metaAtingida,
+      aguardandoMarcoDBAcad,
       regrasBaseVersao: REGRAS_BASE_VERSAO,
       ...(indicadoresEducadoresDBAcad ? { indicadoresEducadoresDBAcad } : {}),
     },
@@ -2089,12 +2061,13 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
   const { sorted, summary } = summarizeCompiledPacotes(compiled, {
     baseMensal,
     indicadoresEducadoresDBAcad,
+    qtdAulaDisponivelPadrao: availability.lessons,
   });
 
   const usouMarcoDBAcad = sorted.some((item) => item.origemQtdAula === 'Evolução DBAcad (API)');
   const origemContagemAulas = usouMarcoDBAcad
     ? 'Evolução DBAcad (API)'
-    : (usarFichaNaFranquia ? 'ObterRelatorioFicha' : 'PresencaFalta');
+    : (usarFichaNaFranquia ? 'ObterRelatorioFicha' : 'Aguardando Marco DBAcad (Dia 1º)');
 
   return {
     codigoFranquia: Number(franchiseId),
@@ -2134,12 +2107,21 @@ async function syncPackageSnapshot(session, franchiseId, month, year, options = 
 function normalizeSnapshotForRead(snapshot, baseMensal = null) {
   if (!snapshot || typeof snapshot !== 'object') return snapshot;
   const effectiveBase = baseMensal || snapshot.baseMensal || null;
+  const qtdEsperada = numeric(snapshot.qtdAulaDisponivelPadrao, 0) > 0
+    ? numeric(snapshot.qtdAulaDisponivelPadrao, DEFAULT_PACKAGE_LESSONS)
+    : DEFAULT_PACKAGE_LESSONS;
   const { sorted, summary } = summarizeCompiledPacotes(snapshot.pacotesCompilado || [], {
     baseMensal: effectiveBase,
     indicadoresEducadoresDBAcad: snapshot.resumo?.indicadoresEducadoresDBAcad || null,
+    qtdAulaDisponivelPadrao: qtdEsperada,
   });
+  const origemContagem =
+    snapshot.origemContagemAulas === 'PresencaFalta'
+      ? 'Aguardando Marco DBAcad (Dia 1º)'
+      : snapshot.origemContagemAulas;
   return {
     ...snapshot,
+    origemContagemAulas: origemContagem,
     pacotesCompilado: sorted,
     baseMensalInfo: effectiveBase
       ? {

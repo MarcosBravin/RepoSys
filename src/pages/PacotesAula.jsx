@@ -74,6 +74,12 @@ function getEstimativaStyle(estimativa = '') {
     if (norm.includes('aluno novo')) {
       return { color: '#A855F7', bg: 'rgba(168, 85, 247, 0.14)' };
     }
+    if (norm.includes('aguardando marco')) {
+      return { color: '#64748B', bg: 'rgba(100, 116, 139, 0.16)' };
+    }
+    return { color: '#64748B', bg: 'rgba(100, 116, 139, 0.16)' };
+  }
+  if (norm.includes('aguardando marco')) {
     return { color: '#64748B', bg: 'rgba(100, 116, 139, 0.16)' };
   }
   if (norm.includes('inativo') || norm.includes('desistente')) {
@@ -588,17 +594,13 @@ export default function PacotesAula({ user, showToast }) {
       if (!map.has(ed)) {
         map.set(ed, {
           educador: ed,
-          contratos: new Map(),
+          items: [],
           somaPresenca: 0,
           countPresenca: 0,
         });
       }
       const acc = map.get(ed);
-      const cKey = String(item.contrato || item.contratoCurso);
-      if (!acc.contratos.has(cKey)) {
-        acc.contratos.set(cKey, []);
-      }
-      acc.contratos.get(cKey).push(item);
+      acc.items.push(item);
 
       const isDiscounted = Boolean(item.ehDescontadoBase || item.ehIngles || item.ehRobotica || item.ehRenovacaoFutura);
       if (item.alunoNovo !== 'Sim' && !isDiscounted && !item.foraDaBase && !item.ehInativo) {
@@ -609,49 +611,42 @@ export default function PacotesAula({ user, showToast }) {
 
     return Array.from(map.values())
       .map((ed) => {
-        let baseVeteranos = 0;
+        let baseFormacoes = 0;
         let emDia = 0;
         let descontados = 0;
         let novosCount = 0;
         let atrasados = 0;
         let inativos = 0;
 
-        for (const items of ed.contratos.values()) {
-          const eligibleItems = items.filter(
-            (i) => !(i.ehDescontadoBase || i.ehIngles || i.ehRobotica || i.ehRenovacaoFutura)
-          );
-          if (eligibleItems.length === 0) {
-            if (items.some((i) => i.alunoNovo === 'Sim') && !items.some((i) => i.ehRenovacaoFutura)) {
-              novosCount += 1;
-            } else {
-              descontados += 1;
-            }
+        for (const item of ed.items) {
+          const isDiscounted = Boolean(item.ehDescontadoBase || item.ehIngles || item.ehRobotica || item.ehRenovacaoFutura);
+          if (isDiscounted) {
+            descontados += 1;
             continue;
           }
-          if (eligibleItems.some((i) => i.alunoNovo === 'Sim')) {
+          if (item.alunoNovo === 'Sim') {
             novosCount += 1;
             continue;
           }
 
-          baseVeteranos += 1;
-          const isInactive = eligibleItems.every((i) => i.ehInativo);
-          if (isInactive) {
+          baseFormacoes += 1;
+          if (item.ehInativo) {
             inativos += 1;
-          } else if (eligibleItems.filter((i) => !i.ehInativo).every((i) => i.emDiaPacote)) {
+          } else if (item.emDiaPacote) {
             emDia += 1;
           } else {
             atrasados += 1;
           }
         }
 
-        const pctOficial = baseVeteranos > 0
-          ? Math.round(((emDia / baseVeteranos) * 100 + Number.EPSILON) * 100) / 100
+        const pctOficial = baseFormacoes > 0
+          ? Math.round(((emDia / baseFormacoes) * 100 + Number.EPSILON) * 100) / 100
           : 0;
         const dbacad = dbacadMap[ed.educador] || null;
 
         return {
           educador: ed.educador,
-          totalBase: baseVeteranos,
+          totalBase: baseFormacoes,
           emDia,
           descontados,
           atrasados,
@@ -702,12 +697,17 @@ export default function PacotesAula({ user, showToast }) {
     });
   }, [baseItems, viewTab, orderBy, orderDir]);
 
-  // Métricas oficiais sobre a Base Fixa da abertura do mês (Inglês, Robótica e Renovação futura descontados)
+  // Métricas oficiais sobre a Base Fixa da abertura do mês (apenas aulas concluídas no pacote; meta oficial de 90%)
   const kpis = useMemo(() => {
     if (educatorFilter === 'TODOS' && !search.trim() && snapshot?.resumo) {
       const r = snapshot.resumo;
       const baseFixa = r.totalBaseFixa ?? r.totalContratosDistintos ?? 0;
       const emDia = r.totalEmDiaNaBase ?? r.totalDentroOuAcimaEstimado ?? 0;
+      const mediaPacote = r.percentualPacoteOficial ?? r.mediaPercentualPacote ?? 0;
+      const mediaPresenca = r.mediaPercentualPresenca ?? 0;
+      const metaMinima90 = r.metaMinimaFormacoes90 ?? Math.ceil(baseFixa * 0.9);
+      const faltamMeta90 = r.faltamParaMeta90 ?? Math.max(0, metaMinima90 - emDia);
+      const diffPresencaPacote = r.diferencaPresencaPacote ?? Math.round((mediaPresenca - mediaPacote) * 100) / 100;
       return {
         isFiltered: false,
         baseFixa,
@@ -718,21 +718,18 @@ export default function PacotesAula({ user, showToast }) {
         inglesDescontados: r.totalInglesDescontados ?? 0,
         roboticaDescontados: r.totalRoboticaDescontados ?? 0,
         renovacaoFuturaDescontados: r.totalRenovacaoFuturaDescontados ?? 0,
-        mediaPacote: r.percentualPacoteOficial ?? r.mediaPercentualPacote ?? 0,
+        mediaPacote,
         emDia,
         dinamicaEmDia: r.totalDinamicaVeteranosEmDia ?? emDia,
+        metaMinima90,
+        faltamMeta90,
+        diffPresencaPacote,
+        aguardandoMarcoDBAcad: Boolean(r.aguardandoMarcoDBAcad),
         abaixo: r.totalVeteranosAtrasados ?? ((r.totalAbaixoOuMuitoAbaixo ?? 0) + (r.totalInativosVeteranos ?? 0)),
         abaixoAtivos: r.totalVeteranosAtrasadosAtivos ?? r.totalAbaixoOuMuitoAbaixo ?? 0,
         inativos: r.totalInativosVeteranos ?? 0,
-        mediaPresenca: r.mediaPercentualPresenca ?? 0,
+        mediaPresenca,
       };
-    }
-
-    const contractMap = new Map();
-    for (const it of baseItems) {
-      const k = String(it.contrato || it.contratoCurso);
-      if (!contractMap.has(k)) contractMap.set(k, []);
-      contractMap.get(k).push(it);
     }
 
     let vetBase = 0;
@@ -745,29 +742,23 @@ export default function PacotesAula({ user, showToast }) {
     let inatVet = 0;
     let atrAtivos = 0;
 
-    for (const items of contractMap.values()) {
-      const eligibleItems = items.filter(
-        (i) => !(i.ehDescontadoBase || i.ehIngles || i.ehRobotica || i.ehRenovacaoFutura)
-      );
-      if (eligibleItems.length === 0) {
-        if (items.some((i) => i.alunoNovo === 'Sim') && !items.some((i) => i.ehRenovacaoFutura)) {
-          novosCnt += 1;
-        } else {
-          descontadosCnt += 1;
-          if (items.some((i) => i.ehRenovacaoFutura)) renDescCnt += 1;
-          else if (items.some((i) => i.ehIngles)) ingDescCnt += 1;
-          else if (items.some((i) => i.ehRobotica)) robDescCnt += 1;
-        }
+    for (const it of baseItems) {
+      const isDiscounted = Boolean(it.ehDescontadoBase || it.ehIngles || it.ehRobotica || it.ehRenovacaoFutura);
+      if (isDiscounted) {
+        descontadosCnt += 1;
+        if (it.ehRenovacaoFutura) renDescCnt += 1;
+        else if (it.ehIngles) ingDescCnt += 1;
+        else if (it.ehRobotica) robDescCnt += 1;
         continue;
       }
-      if (eligibleItems.some((i) => i.alunoNovo === 'Sim')) {
+      if (it.alunoNovo === 'Sim') {
         novosCnt += 1;
         continue;
       }
       vetBase += 1;
-      if (eligibleItems.every((i) => i.ehInativo)) {
+      if (it.ehInativo) {
         inatVet += 1;
-      } else if (eligibleItems.filter((i) => !i.ehInativo).every((i) => i.emDiaPacote)) {
+      } else if (it.emDiaPacote) {
         dinEmDia += 1;
       } else {
         atrAtivos += 1;
@@ -784,6 +775,9 @@ export default function PacotesAula({ user, showToast }) {
     const mediaPresenca = ativosVet.length
       ? Math.round((ativosVet.reduce((s, it) => s + (it.porcentagemPresenca || 0), 0) / ativosVet.length) * 100) / 100
       : 0;
+    const metaMinima90 = Math.ceil(vetBase * 0.9);
+    const faltamMeta90 = Math.max(0, metaMinima90 - dinEmDia);
+    const diffPresencaPacote = Math.round((mediaPresenca - pct) * 100) / 100;
 
     return {
       isFiltered: true,
@@ -798,6 +792,10 @@ export default function PacotesAula({ user, showToast }) {
       mediaPacote: pct,
       emDia: dinEmDia,
       dinamicaEmDia: dinEmDia,
+      metaMinima90,
+      faltamMeta90,
+      diffPresencaPacote,
+      aguardandoMarcoDBAcad: false,
       abaixo: atrAtivos + inatVet,
       abaixoAtivos: atrAtivos,
       inativos: inatVet,
@@ -1027,12 +1025,18 @@ export default function PacotesAula({ user, showToast }) {
 
       {snapshot && !loading && (
         <>
+          {kpis.aguardandoMarcoDBAcad && (
+            <Alert severity="warning">
+              <strong>Atenção:</strong> Presenças na escola não contam como aulas concluídas no pacote. Como este mês ainda não possuía o marco acumulado do DBAcad na abertura do dia 1º para esta franquia, a contagem real de aulas concluídas iniciará automaticamente a partir da virada do dia 1º.
+            </Alert>
+          )}
+
           {/* Cards Executivos */}
           <Grid container spacing={1.75}>
             <Grid item xs={12} sm={6} lg={3}>
               <StatCard
                 icon={<GroupsIcon />}
-                label={kpis.isFiltered ? 'Veteranos no filtro' : 'Base fixa do mês'}
+                label={kpis.isFiltered ? 'Formações na base (filtro)' : 'Base fixa de compromisso'}
                 value={kpis.baseFixa}
                 color={colors.primaryLight}
                 action={
@@ -1047,31 +1051,31 @@ export default function PacotesAula({ user, showToast }) {
                 sub={
                   kpis.isFiltered
                     ? `${kpis.novos} matrícula(s) no mês · ${kpis.descontados} descontado(s)`
-                    : `Ativos + Inativos na abertura · ${kpis.novos} novo(s) · ${kpis.descontados} descontado(s)`
+                    : `Ativos + Inativos abertura · ${kpis.novos} novo(s) · ${kpis.descontados} descontado(s)`
                 }
               />
             </Grid>
             <Grid item xs={12} sm={6} lg={3}>
               <StatCard
                 icon={<TrendingUpIcon />}
-                label="Conclusão oficial do pacote"
+                label="Entrega de pacotes (Meta 90%)"
                 value={`${kpis.mediaPacote}%`}
-                color={kpis.mediaPacote >= 85 ? colors.sim : colors.secondary}
+                color={kpis.mediaPacote >= 90 ? colors.sim : colors.secondary}
                 progress={kpis.mediaPacote}
-                sub={`${kpis.emDia} de ${kpis.baseFixa} contratos da base em dia`}
+                sub={
+                  kpis.faltamMeta90 > 0
+                    ? `${kpis.emDia}/${kpis.baseFixa} entregues · Meta 90%: ${kpis.metaMinima90} (faltam ${kpis.faltamMeta90})`
+                    : `${kpis.emDia}/${kpis.baseFixa} entregues · Meta de 90% (${kpis.metaMinima90}) atingida!`
+                }
               />
             </Grid>
             <Grid item xs={12} sm={6} lg={3}>
               <StatCard
                 icon={<CheckCircleIcon />}
-                label="Veteranos em dia na base"
+                label="Formações entregues vs Presença"
                 value={kpis.emDia}
                 color={colors.sim}
-                sub={
-                  kpis.descontados > 0
-                    ? `Presença média: ${kpis.mediaPresenca}% · ${kpis.inglesDescontados} Inglês descontado(s)`
-                    : `Presença média na base: ${kpis.mediaPresenca}%`
-                }
+                sub={`Presença: ${kpis.mediaPresenca}% (Meta 90%) · Dif. Presença/Pacote: ${kpis.diffPresencaPacote > 0 ? '+' : ''}${kpis.diffPresencaPacote} p.p.`}
               />
             </Grid>
             <Grid item xs={12} sm={6} lg={3}>
@@ -1155,7 +1159,7 @@ export default function PacotesAula({ user, showToast }) {
                                   height: 7,
                                   borderRadius: 4,
                                   '& .MuiLinearProgress-bar': {
-                                    bgcolor: ed.mediaPacote >= 85 ? '#10B981' : '#38BDF8',
+                                    bgcolor: ed.mediaPacote >= 90 ? '#10B981' : '#38BDF8',
                                   },
                                 }}
                               />
